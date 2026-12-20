@@ -271,16 +271,18 @@ HyperEVM source is off, so on Alchemy this changes nothing. F1 counts them separ
   other chains are unaffected. At 00:00 UTC the counter resets and polling resumes.
 - **Defaults** (profile `dailyCuBudget`, override `PROFILE_<FAMILY>_DAILY_CU_BUDGET`, 0 = off):
   sized from F2, several times the expected spend, so only a runaway stops a chain.
-- **Health**: `/health` returns `budgets` (per chain: day, budget, used, percent, paused,
-  resumesAt, calls, CU and calls per method) and `reorgs`. It always answers 200: a failing
-  health check would make Railway restart the replica, which would reset the counters.
-- **Limits, deliberate**: the counter is in memory. A restart starts the day at zero, so a crash
-  loop can spend up to one budget per restart, and each replica counts only its own requests
-  (the Register loops run on every replica, the Exchange only on the lease holder). The
-  dashboard stays the authority for the team total. Persisting the counter would need a
-  table (a migration) and cross-replica coordination for a guard that, at the defaults, sits
-  well above the expected spend. The counter also counts requests to a non-Alchemy URL at
-  Alchemy's price, which only makes the guard stricter there.
+- **Shared, persisted count** (migration 018, `indexer_cu_usage`): one row per (chain, UTC day,
+  method). Each replica sends its charges every 10 s, at startup (a read before the first
+  request) and at shutdown through `indexer_cu_add`, an atomic insert-or-increment that
+  returns every chain's day and month totals across replicas. A meter's `used` is that shared
+  total plus its own unsent and in-flight charges. A restart or another replica continues the
+  same day's count, and every replica pauses on the shared total. Charges since the last flush
+  (at most 10 s) are lost only if the process is killed without SIGTERM. Without the table, the
+  replica counts in memory and retries.
+- **Health**: `/health` returns `budgets` read from the table (all replicas, per method), with
+  each chain's budget and pause state, plus `indexer` (lease) and `reorgs`. It always answers
+  200: a failing health check would make Railway restart the replica.
+- The meter also counts requests to a non-Alchemy URL at Alchemy's price.
 - **Tests** (`test/cu-budget.test.ts`): CU per method and batch parsing; the warning at 80%, once;
   the pause at 100% and the request that is never sent; one chain paused while another keeps
   ticking through the real chain loop; resuming at 00:00 UTC with an injected clock;

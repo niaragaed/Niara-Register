@@ -5,6 +5,7 @@ import type { EventData } from "./events";
 import type { NewSolanaOffering, RegisteredSolanaOffering } from "./pmes-solana";
 import type { NewEtrEvent, NewSignatureV2 } from "./v2";
 import { isMissingColumn } from "./solana-cursor";
+import { cuStoreError, type CuRow, type CuStore } from "./cu-budget";
 
 // Client with the service role key: the indexer needs to write straight to
 // Postgres, bypassing any RLS that exists for the site's public client. Never
@@ -332,3 +333,25 @@ export async function registerSolanaOffering(offering: NewSolanaOffering): Promi
   }
   throw new Error(`Could not number offering ${offering.endereco} after 5 attempts.`);
 }
+
+// ── shared CU counter (migration 018, cu-budget.ts) ─────────────────────────────
+
+/** Atomic per-(network, UTC day, method) counter shared by every replica. */
+export const cuStore: CuStore = {
+  async add(day, rows) {
+    const { data, error } = await supabase.rpc("indexer_cu_add", { p_day: day, p_rows: rows });
+    if (error) throw cuStoreError(error);
+    return ((data ?? []) as { network: string; day_cu: number | string; month_cu: number | string }[]).map((r) => ({
+      network: r.network,
+      dayCu: Number(r.day_cu),
+      monthCu: Number(r.month_cu),
+    }));
+  },
+  async read(day) {
+    const { data, error } = await supabase.from("indexer_cu_usage").select("network, method, calls, cu").eq("day", day);
+    if (error) throw cuStoreError(error);
+    return ((data ?? []) as { network: string; method: string; calls: number | string; cu: number | string }[]).map(
+      (r): CuRow => ({ network: r.network, day, method: r.method, calls: Number(r.calls), cu: Number(r.cu) }),
+    );
+  },
+};

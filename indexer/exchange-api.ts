@@ -26,7 +26,7 @@ type Deps = {
   /** Chain head of a network (the block/slot the indexer scans up to), or null if unknown. Optional: without it head and lag are null. */
   head?: (network: ExchangeNetwork) => Promise<number | null>;
   /** Extra /health fields (CU budgets, reorg counters). Must not throw or carry an RPC URL. */
-  health?: () => Record<string, unknown>;
+  health?: () => Record<string, unknown> | Promise<Record<string, unknown>>;
 };
 
 const EVM_TX = /^0x[0-9a-fA-F]{64}$/;
@@ -128,7 +128,7 @@ export function createApiHandler(deps: Deps) {
       if (url.pathname === "/health") {
         let extra: Record<string, unknown> = {};
         try {
-          extra = deps.health?.() ?? {};
+          extra = (await deps.health?.()) ?? {};
         } catch (error) {
           console.error("[api] health fields failed:", (error as Error).message);
         }

@@ -13,9 +13,14 @@
  *                              without reaching the network
  *   next UTC day             → the counter resets and the chain resumes
  *
- * Other chains are never affected. The counter is in memory: a restart starts
- * the day at zero again, and with several replicas each counts its own calls
- * (docs/alchemy-usage.md, E).
+ * Other chains are never affected.
+ *
+ * The count is shared: every replica adds its charges to `indexer_cu_usage`
+ * (migration 018) every few seconds through `indexer_cu_add`, which increments
+ * atomically and returns the day's total across all replicas. A meter's
+ * `used` is that shared total plus what this replica has not sent yet, so a
+ * restart or another replica continues the same day's count. Without the
+ * migration (or the database) the meter keeps counting in memory and retries.
  */
 
 /** CU per call, from Alchemy's compute-unit cost table: every method the indexer sends, plus eth_subscribe (compared in docs/alchemy-usage.md, F). */
@@ -70,14 +75,35 @@ export type BudgetSnapshot = {
   day: string;
   /** CU per day; 0 = guard off. */
   budget: number;
+  /** The day's CU across all replicas (shared count + this replica's unsent charges). */
   used: number;
   /** used / budget × 100, one decimal; null when the guard is off. */
   percent: number | null;
   paused: boolean;
-  /** Next UTC midnight, when a paused chain resumes. */
+  /** When a paused chain resumes (next UTC midnight). */
   resumesAt: string | null;
+  /** True when the last exchange with the shared counter worked; false = in memory only. */
+  persisted: boolean;
+  /** This replica's requests today, per method. */
   calls: number;
   byMethod: Record<string, { calls: number; cu: number }>;
+};
+
+/** One delta of the shared counter (a row of indexer_cu_usage). */
+export type CuRow = { network: string; day: string; method: string; calls: number; cu: number };
+
+/** A Supabase error of the shared counter as a short message: a missing table or function means migration 018. */
+export function cuStoreError(error: { code?: string; message?: string }): Error {
+  const missing = ["PGRST202", "42883", "42P01", "PGRST205"].includes(error.code ?? "");
+  return new Error(missing ? "migration 018 (indexer_cu_usage) not applied" : `indexer_cu_usage: ${error.message ?? "unknown error"}`);
+}
+
+/** The shared, persisted counter (db.ts, migration 018). */
+export type CuStore = {
+  /** Adds the deltas and returns every network's totals for `day` and its calendar month, all replicas included. */
+  add(day: string, rows: CuRow[]): Promise<{ network: string; dayCu: number; monthCu: number }[]>;
+  /** The day's rows, per network and method (for /health). */
+  read(day: string): Promise<CuRow[]>;
 };
 
 export type CuMeter = {
@@ -85,9 +111,15 @@ export type CuMeter = {
   /** Charges one request per method (a batch body lists several). Throws BudgetPausedError when paused. */
   charge(methods: string | string[]): void;
   paused(): boolean;
-  /** Milliseconds until the next UTC day. */
+  /** Milliseconds until the chain may resume (next UTC day). */
   msUntilResume(): number;
   snapshot(): BudgetSnapshot;
+  /** Unsent deltas, removed from the meter (the registry sends them). */
+  takePending(): CuRow[];
+  /** Puts deltas back after a failed send. */
+  restorePending(rows: CuRow[]): void;
+  /** The shared total of `day` after a send (all replicas). */
+  setShared(day: string, dayCu: number, persisted: boolean): void;
 };
 
 type Log = { warn(message: string): void; error(message: string): void; info(message: string): void };
@@ -96,6 +128,11 @@ const DAY_MS = 86_400_000;
 const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 const nextUtcMidnight = (ms: number) => (Math.floor(ms / DAY_MS) + 1) * DAY_MS;
 const unknownWarned = new Set<string>();
+const defaultLog: Log = {
+  warn: (m) => console.warn(m),
+  error: (m) => console.error(m),
+  info: (m) => console.log(m),
+};
 
 export function createCuMeter(options: {
   network: string;
@@ -104,38 +141,66 @@ export function createCuMeter(options: {
   warnAt?: number;
   now?: () => number;
   log?: Log;
+  /** Keep unsent deltas of past days (true when a store will send them). */
+  keepPastDays?: boolean;
 }): CuMeter {
   const { network } = options;
   const budget = Math.max(0, options.dailyBudget);
   const warnAt = options.warnAt ?? 0.8;
   const now = options.now ?? Date.now;
-  const log: Log = options.log ?? {
-    warn: (m) => console.warn(m),
-    error: (m) => console.error(m),
-    info: (m) => console.log(m),
-  };
+  const log: Log = options.log ?? defaultLog;
 
   let day = utcDay(now());
-  let used = 0;
+  /** The day's total in the shared counter at the last send (all replicas). */
+  let shared = 0;
+  let persisted = false;
+  /** Unsent deltas, by day and method. */
+  let pending = new Map<string, CuRow>();
+  /** Deltas being sent (counted until the send settles). */
+  let inflight: CuRow[] = [];
+  /** This replica's requests today. */
   let calls = 0;
+  let byMethod: Record<string, { calls: number; cu: number }> = {};
   let warned = false;
   let isPaused = false;
-  let byMethod: Record<string, { calls: number; cu: number }> = {};
+
+  const pendingToday = () => {
+    let cu = 0;
+    for (const r of pending.values()) if (r.day === day) cu += r.cu;
+    for (const r of inflight) if (r.day === day) cu += r.cu;
+    return cu;
+  };
+  const used = () => shared + pendingToday();
 
   function rollover(): void {
     const today = utcDay(now());
     if (today === day) return;
-    if (isPaused) log.info(`[budget] ${network}: new UTC day ${today}, polling resumed (spent ${used} of ${budget} CU on ${day})`);
+    if (isPaused) log.info(`[budget] ${network}: new UTC day ${today}, polling resumed (spent ${used()} of ${budget} CU on ${day})`);
+    if (!options.keepPastDays) pending = new Map();
     day = today;
-    used = 0;
+    shared = 0;
     calls = 0;
+    byMethod = {};
     warned = false;
     isPaused = false;
-    byMethod = {};
   }
 
   function resumesAt(): string {
     return new Date(nextUtcMidnight(now())).toISOString();
+  }
+
+  /** Warning at warnAt, pause at 100%, each logged once a day. */
+  function evaluate(): void {
+    if (budget === 0) return;
+    const u = used();
+    if (!warned && u >= budget * warnAt) {
+      warned = true;
+      log.warn(`[budget] ${network}: ${u} of ${budget} CU spent today (${Math.round((u / budget) * 100)}%) — polling pauses at 100%`);
+    }
+    if (!isPaused && u >= budget) {
+      isPaused = true;
+      log.error(`[budget] ${network}: daily CU budget reached (${u} of ${budget}) — polling paused until ${resumesAt()}; other chains are not affected`);
+    }
   }
 
   function chargeOne(method: string): void {
@@ -147,20 +212,15 @@ export function createCuMeter(options: {
         log.warn(`[budget] ${method} is not in the CU table; counted as ${UNKNOWN_METHOD_CU} CU`);
       }
     }
-    used += cost;
+    const key = `${day}|${method}`;
+    const row = pending.get(key) ?? { network, day, method, calls: 0, cu: 0 };
+    row.calls++;
+    row.cu += cost;
+    pending.set(key, row);
     calls++;
     const m = (byMethod[method] ??= { calls: 0, cu: 0 });
     m.calls++;
     m.cu += cost;
-    if (budget === 0) return;
-    if (!warned && used >= budget * warnAt) {
-      warned = true;
-      log.warn(`[budget] ${network}: ${used} of ${budget} CU spent today (${Math.round((used / budget) * 100)}%) — polling pauses at 100%`);
-    }
-    if (used >= budget) {
-      isPaused = true;
-      log.error(`[budget] ${network}: daily CU budget reached (${used} of ${budget}) — polling paused until ${resumesAt()}; other chains are not affected`);
-    }
   }
 
   return {
@@ -169,6 +229,7 @@ export function createCuMeter(options: {
       rollover();
       if (isPaused) throw new BudgetPausedError(network, resumesAt());
       for (const method of Array.isArray(methods) ? methods : [methods]) chargeOne(method);
+      evaluate();
     },
     paused() {
       rollover();
@@ -179,17 +240,44 @@ export function createCuMeter(options: {
     },
     snapshot() {
       rollover();
+      const u = used();
       return {
         network,
         day,
         budget,
-        used,
-        percent: budget > 0 ? Math.round((used / budget) * 1000) / 10 : null,
+        used: u,
+        percent: budget > 0 ? Math.round((u / budget) * 1000) / 10 : null,
         paused: isPaused,
         resumesAt: isPaused ? resumesAt() : null,
+        persisted,
         calls,
         byMethod: Object.fromEntries(Object.entries(byMethod).map(([k, v]) => [k, { ...v }])),
       };
+    },
+    takePending() {
+      const rows = [...pending.values()];
+      pending = new Map();
+      inflight = rows;
+      return rows;
+    },
+    restorePending(rows) {
+      inflight = [];
+      for (const r of rows) {
+        const key = `${r.day}|${r.method}`;
+        const row = pending.get(key) ?? { ...r, calls: 0, cu: 0 };
+        row.calls += r.calls;
+        row.cu += r.cu;
+        pending.set(key, row);
+      }
+    },
+    setShared(forDay, dayCu, ok) {
+      rollover();
+      persisted = ok;
+      // A successful send: the in-flight deltas are now part of the shared total.
+      if (ok) inflight = [];
+      if (forDay !== day) return;
+      shared = dayCu;
+      evaluate();
     },
   };
 }
@@ -230,20 +318,131 @@ export function meteredJsonRpc<R extends <T = unknown>(method: string, params: u
   }) as R;
 }
 
-/** One meter per chain for this process, sized from the network profile. */
-export function createBudgetRegistry(budgetFor: (network: string) => number, options: { now?: () => number; log?: Log } = {}) {
+/**
+ * One meter per chain for this process, sized from the network profile, and
+ * the link to the shared counter: `flush()` sends every meter's unsent deltas
+ * in one call and brings back the day's totals of all replicas.
+ */
+export function createBudgetRegistry(
+  budgetFor: (network: string) => number,
+  options: { now?: () => number; log?: Log; store?: CuStore; sleep?: (ms: number) => Promise<void> } = {},
+) {
+  const { store } = options;
+  const now = options.now ?? Date.now;
+  const log: Log = options.log ?? defaultLog;
   const meters = new Map<string, CuMeter>();
-  return {
-    meter(network: string): CuMeter {
-      let m = meters.get(network);
-      if (!m) {
-        m = createCuMeter({ network, dailyBudget: budgetFor(network), now: options.now, log: options.log });
-        meters.set(network, m);
+  const monthUsed = new Map<string, number>();
+  /** The day's shared totals at the last flush, for meters created afterwards. */
+  let lastTotals: { day: string; byNetwork: Map<string, number> } | null = null;
+  let failing: string | null = null;
+  let stopped = false;
+  let inflight: Promise<boolean> | null = null;
+
+  function meter(network: string): CuMeter {
+    let m = meters.get(network);
+    if (!m) {
+      m = createCuMeter({ network, dailyBudget: budgetFor(network), now, log, keepPastDays: !!store });
+      meters.set(network, m);
+      if (lastTotals) m.setShared(lastTotals.day, lastTotals.byNetwork.get(network) ?? 0, true);
+    }
+    return m;
+  }
+
+  async function send(): Promise<boolean> {
+    if (!store) return false;
+    const taken = [...meters.values()].map((m) => ({ m, rows: m.takePending() }));
+    const rows = taken.flatMap((t) => t.rows);
+    const day = utcDay(now());
+    try {
+      const totals = await store.add(day, rows);
+      const byNetwork = new Map(totals.map((t) => [t.network, t]));
+      for (const t of totals) monthUsed.set(t.network, t.monthCu);
+      lastTotals = { day, byNetwork: new Map(totals.map((t) => [t.network, t.dayCu])) };
+      for (const m of meters.values()) m.setShared(day, byNetwork.get(m.network)?.dayCu ?? 0, true);
+      if (failing) log.info(`[budget] shared CU counter reachable again; ${rows.length} pending row(s) sent`);
+      failing = null;
+      return true;
+    } catch (error) {
+      for (const t of taken) t.m.restorePending(t.rows);
+      for (const m of meters.values()) m.setShared("", 0, false);
+      const message = (error as Error).message ?? String(error);
+      if (failing !== message) {
+        log.warn(`[budget] shared CU counter not reachable (${message}); counting in memory on this replica and retrying`);
+        failing = message;
       }
-      return m;
+      return false;
+    }
+  }
+
+  /** Sends the unsent deltas and refreshes the shared totals. Concurrent calls share one request. */
+  function flush(): Promise<boolean> {
+    if (!inflight) inflight = send().finally(() => (inflight = null));
+    return inflight;
+  }
+
+  return {
+    meter,
+    flush,
+    /** Flushes every `intervalMs` until stop(). */
+    async run(intervalMs = 10_000): Promise<void> {
+      const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+      while (!stopped) {
+        await flush();
+        if (!stopped) await sleep(intervalMs);
+      }
+    },
+    /** Stops the periodic flush and sends what is left. */
+    async stop(): Promise<void> {
+      stopped = true;
+      await flush();
     },
     snapshots(): BudgetSnapshot[] {
       return [...meters.values()].map((m) => m.snapshot());
+    },
+    /** This calendar month's CU per network across all replicas, as of the last flush (null if never read). */
+    monthUsed(network: string): number | null {
+      return monthUsed.get(network) ?? null;
+    },
+    /**
+     * For /health: the day's counters read from the shared table (all
+     * replicas, per method), with each chain's budget and pause state. Falls
+     * back to this replica's memory when the table cannot be read.
+     */
+    async health(): Promise<{ source: "database" | "memory"; day: string; chains: (BudgetSnapshot & { monthUsed: number | null })[] }> {
+      const day = utcDay(now());
+      const local = new Map([...meters.values()].map((m) => [m.network, m.snapshot()]));
+      let rows: CuRow[] | null = null;
+      if (store) {
+        try {
+          await flush();
+          rows = await store.read(day);
+        } catch {
+          rows = null;
+        }
+      }
+      if (!rows) return { source: "memory", day, chains: [...local.values()].map((s) => ({ ...s, monthUsed: monthUsed.get(s.network) ?? null })) };
+      const networks = new Set([...local.keys(), ...rows.map((r) => r.network)]);
+      const chains = [...networks].sort().map((network) => {
+        const mine = rows!.filter((r) => r.network === network);
+        const snap = local.get(network);
+        const budget = snap?.budget ?? budgetFor(network);
+        const usedDb = mine.reduce((a, r) => a + r.cu, 0);
+        const used = Math.max(usedDb, snap?.used ?? 0);
+        return {
+          network,
+          day,
+          budget,
+          used,
+          percent: budget > 0 ? Math.round((used / budget) * 1000) / 10 : null,
+          paused: snap?.paused ?? false,
+          resumesAt: snap?.resumesAt ?? null,
+          persisted: true,
+          calls: mine.reduce((a, r) => a + r.calls, 0),
+          byMethod: Object.fromEntries(mine.map((r) => [r.method, { calls: r.calls, cu: r.cu }])),
+          monthUsed: monthUsed.get(network) ?? null,
+        };
+      });
+      return { source: "database", day, chains };
     },
   };
 }

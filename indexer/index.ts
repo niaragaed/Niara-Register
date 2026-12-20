@@ -39,7 +39,11 @@ const sharedRpcs = new Map<string, SharedEvmRpc>();
 // Daily CU budget per chain (cu-budget.ts): every request is charged before it
 // is sent, on the EVM providers (preflightFunc), the Solana connections
 // (fetch) and the Exchange's JSON-RPC.
-const budgets = createBudgetRegistry((network) => chainProfile(network as IndexedNetwork).dailyCuBudget);
+// The count is shared by every replica through indexer_cu_usage (migration
+// 018), flushed every 10 s and at shutdown; nothing is written in a dry run.
+const budgets = createBudgetRegistry((network) => chainProfile(network as IndexedNetwork).dailyCuBudget, {
+  store: config.dryRun ? undefined : db.cuStore,
+});
 
 function evmProvider(network: string, rpcUrl: string, chainId: number): ethers.JsonRpcProvider {
   let p = providers.get(network);
@@ -315,6 +319,11 @@ async function startV2(): Promise<void> {
 
 async function loop(): Promise<void> {
   logRpcSources();
+  // Today's shared count first, so a restart continues it before the first request.
+  if (!config.dryRun) {
+    await budgets.flush();
+    void budgets.run();
+  }
   for (const line of describeProfiles()) console.log(`[indexer] ${line}`);
   await indexer.start();
   if (solanaIndexer) {
@@ -510,11 +519,12 @@ if (exchangeConfig.api.enabled && !config.dryRun) {
     head: createHeadReader(exchangeConfig, {
       rpcFor: (url, network) => meteredJsonRpc(budgets.meter(network), createJsonRpc(url, { timeoutMs: 4_000 })),
     }),
-    health: () => ({
+    health: async () => ({
       profile: profileName(),
       // Whether this replica runs the Register loops (it holds the lease) or only serves HTTP.
       indexer: { lease: registerLease.name, holder: registerLease.holder, active: registerLease.isHeld() },
-      budgets: budgets.snapshots(),
+      // Read from the shared counter (all replicas); this replica's memory if the table cannot be read.
+      budgets: await budgets.health(),
       reorgs: [...sharedRpcs].map(([network, rpc]) => ({
         network,
         overlapBlocks: rpc.overlapBlocks,
@@ -529,7 +539,7 @@ if (exchangeConfig.api.enabled && !config.dryRun) {
 /** Frees the exchange lease (at most 5 s), then exits. */
 async function shutdown(signal: string): Promise<void> {
   console.log(`[indexer] shutting down (${signal})...`);
-  await Promise.race([Promise.all([exchange.stop(), registerLease.stop()]), sleep(5_000)]);
+  await Promise.race([Promise.all([exchange.stop(), registerLease.stop(), budgets.stop()]), sleep(5_000)]);
   process.exit(0);
 }
 process.on("SIGINT", () => void shutdown("SIGINT"));
