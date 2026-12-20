@@ -228,3 +228,29 @@ The Exchange settlement sources (Base, Robinhood, Tempo and, once deployed, Hype
 own `eth_getLogs` and their `finalized` head. They run only on the lease holder, and the Register
 loops run on every replica. Today none of those networks is on Alchemy, and the Exchange's
 HyperEVM source is off, so on Alchemy this changes nothing. F1 counts them separately.
+
+## D. Correctness: no missed and no duplicated events
+
+- **Confirmations per chain** (profile): every EVM source reads up to head − confirmations, and
+  the Sepolia v1 batch does too now. Solana reads at commitment `finalized`.
+- **Overlap window** (`chain-rpc.ts`): every `eth_getLogs` starts `overlapBlocks` below the
+  requested range (about a minute of blocks), in the same call, so it costs no extra CU. The
+  common way to miss a log is a load-balanced RPC whose `eth_getLogs` node lags the node that gave
+  the head. The overlap reads that log on the next tick. From the overlap part only logs not
+  delivered before, or now in another block, go back to the sources, so there is no repeated
+  write and no false "events found".
+- **Reorg detection**: logs seen in the last 4 overlap windows are remembered as
+  (transaction, content) → block hash. A re-read that returns one under another block hash means
+  a reorg below the cursor. It is logged with the transactions and counted per chain. A log
+  that disappears is reported as "not returned again", since a reorg that dropped it and a
+  lagging node look the same from one response.
+- **Idempotent writes**: every table uses insert-or-ignore on a stable key, so re-reads and
+  restarts never duplicate. Residual case: a reorg that re-includes a transaction with a
+  different log index adds a second row in tables keyed by `(tx_hash, log_index)`, that is the SMEs
+  ledger and the transferable-record events. Document tables are keyed by content. Confirmations
+  make this unlikely, and the alert names the transaction. Rows are never deleted automatically
+  on one node's word.
+- **Tests** (`test/correctness.test.ts`, `test/chain.test.ts`, `test/profiles.test.ts`): restart
+  mid-range, a lagging node with and without overlap, a reorg (moved and dropped logs), idle
+  backoff then a burst through the chain loop, a refused range split to the provider's stated
+  limit with no gap, Solana pagination with `until` across pages and a restart.

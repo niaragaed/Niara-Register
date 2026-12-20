@@ -46,14 +46,18 @@ function sharedEvmRpc(network: string, rpcUrl: string, chainId: number): SharedE
   let s = sharedRpcs.get(network);
   if (!s) {
     const p = evmProvider(network, rpcUrl, chainId);
-    s = createSharedEvmRpc({
+    const profile = chainProfile(network as IndexedNetwork);
+    s = createSharedEvmRpc(
+      {
       getBlockNumber: () => p.getBlockNumber(),
       getLogs: (f) => p.getLogs(f),
       getBlock: async (b) => {
         const block = await p.getBlock(b);
         return block ? { timestamp: block.timestamp } : null;
       },
-    });
+      },
+      { network, overlapBlocks: profile.overlapBlocks, maxBlockRange: profile.maxBlockRange },
+    );
     sharedRpcs.set(network, s);
   }
   return s;

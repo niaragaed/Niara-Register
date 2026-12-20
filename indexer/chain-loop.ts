@@ -45,7 +45,7 @@ export function createChainTick(deps: {
     if (plans.length === 0) return;
     const from = Math.min(...plans.map((p) => p.from));
     const to = Math.max(...plans.map((p) => p.to));
-    if (deps.maxBlockRange && to - from + 1 > deps.maxBlockRange) return;
+    if (deps.maxBlockRange && to - from + 1 + rpc.overlapBlocks > deps.maxBlockRange) return;
     await rpc.prefetch([...new Set(plans.flatMap((p) => p.addresses))], from, to);
   }
 

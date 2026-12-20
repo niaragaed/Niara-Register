@@ -33,14 +33,16 @@ Rate limits (HTTP 429 / "compute units per second"): ethers' silent retry is tur
 
 `NETWORK_PROFILE` (`testnet`, the default, or `mainnet`) sets, per chain family, the poll interval, the idle backoff, the `eth_getLogs` range ceiling and the confirmations of every Register and Exchange loop on that chain. Schedule: a tick that ends behind the head runs the next one at once; a tick that found events resets the interval to the base; each tick with no events doubles it, up to the idle ceiling; an error keeps the current interval.
 
-| Profile | Family | Poll | Idle backoff up to | Range | Confirmations |
-|---|---|---|---|---|---|
-| `testnet` | ethereum, base, robinhood, hyperevm, tempo | 30 s | 5 min | 10,000 | 5, 5, 20, 2, 2 |
-| `testnet` | solana | 30 s | 5 min | — | commitment `finalized` |
-| `mainnet` (not enabled anywhere) | ethereum | 12 s | 24 s | 10,000 | 3 |
-| `mainnet` | base, robinhood, hyperevm, tempo, solana | 4 s | 8 s | 10,000 | 10, 40, 2, 2, `finalized` |
+| Profile | Family | Poll | Idle backoff up to | Range | Confirmations | Overlap |
+|---|---|---|---|---|---|---|
+| `testnet` | ethereum, base, robinhood, hyperevm, tempo | 30 s | 5 min | 10,000 | 5, 5, 20, 2, 2 | 12, 30, 240, 60, 120 |
+| `testnet` | solana | 30 s | 5 min | — | commitment `finalized` | — |
+| `mainnet` (not enabled anywhere) | ethereum | 12 s | 24 s | 10,000 | 3 | 12 |
+| `mainnet` | base, robinhood, hyperevm, tempo, solana | 4 s | 8 s | 10,000 | 10, 40, 2, 2, `finalized` | 30, 240, 60, 120, — |
 
-Cost projection and the reasoning behind the values: [`docs/alchemy-usage.md`](docs/alchemy-usage.md). Overrides, highest first: a source's own existing variable (`POLL_INTERVAL_MS`, `BLOCK_RANGE_CHUNK`, `<PREFIX>_POLL_INTERVAL_MS`, `<PREFIX>_BLOCK_RANGE_CHUNK`, `<PREFIX>_CONFIRMACOES`, `SOLANA_POLL_INTERVAL_MS`, `EXCHANGE_…_POLL_INTERVAL_MS`, `EXCHANGE_…_MAX_BLOCK_RANGE`), then `PROFILE_<FAMILY>_POLL_MS`, `PROFILE_<FAMILY>_IDLE_MAX_MS`, `PROFILE_<FAMILY>_MAX_BLOCK_RANGE`, `PROFILE_<FAMILY>_CONFIRMATIONS` (family in capitals: `ETHEREUM`, `BASE`, `ROBINHOOD`, `HYPEREVM`, `TEMPO`, `SOLANA`). Startup prints one `[indexer] profile …` line per network and one `profile override: …` line for every override that is set: **unset a stale one** (e.g. `HYPEREVM_BLOCK_RANGE_CHUNK=10`, `BLOCK_RANGE_CHUNK=10`) or it keeps the old cost.
+**No missed and no duplicated events.** Each EVM chain keeps its profile's confirmations behind the head. Every `eth_getLogs` also re-reads the overlap (about a minute of blocks) below its start, in the same call: a log that a lagging node left out of an earlier response is read and written then, and logs already delivered are not handed back. Logs seen in those blocks are remembered with their block hash, so a later read that puts one in another block is a reorg below the cursor: `[indexer] <network>: REORG below the cursor at block N … (transactions)`, also counted per chain. A remembered log that is simply absent is logged as "not returned again". Rows are never deleted automatically: every write is insert-or-ignore on a stable key (`(rede, hash_sha256)`, `(tx_hash, log_index)`, `(rede, hash_registro, versao_contrato, assinante_endereco)`, `(rede, tx_hash, log_index)`), so a re-read never duplicates. A reorg that re-includes a transaction with another log index would add a second row to the SMEs ledger or the transferable-record events. The confirmation depth makes that unlikely, and the alert names the transaction to check.
+
+Cost projection and the reasoning behind the values: [`docs/alchemy-usage.md`](docs/alchemy-usage.md). Overrides, highest first: a source's own existing variable (`POLL_INTERVAL_MS`, `BLOCK_RANGE_CHUNK`, `<PREFIX>_POLL_INTERVAL_MS`, `<PREFIX>_BLOCK_RANGE_CHUNK`, `<PREFIX>_CONFIRMACOES`, `SOLANA_POLL_INTERVAL_MS`, `EXCHANGE_…_POLL_INTERVAL_MS`, `EXCHANGE_…_MAX_BLOCK_RANGE`), then `PROFILE_<FAMILY>_POLL_MS`, `PROFILE_<FAMILY>_IDLE_MAX_MS`, `PROFILE_<FAMILY>_MAX_BLOCK_RANGE`, `PROFILE_<FAMILY>_CONFIRMATIONS`, `PROFILE_<FAMILY>_OVERLAP_BLOCKS` (family in capitals: `ETHEREUM`, `BASE`, `ROBINHOOD`, `HYPEREVM`, `TEMPO`, `SOLANA`). Startup prints one `[indexer] profile …` line per network and one `profile override: …` line for every override that is set: **unset a stale one** (e.g. `HYPEREVM_BLOCK_RANGE_CHUNK=10`, `BLOCK_RANGE_CHUNK=10`) or it keeps the old cost.
 
 ## Additional EVM networks (`evm-signatures.ts`)
 

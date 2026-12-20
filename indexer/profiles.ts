@@ -18,7 +18,7 @@
  *
  * Precedence for a source's value: its own existing variable (e.g.
  * HYPEREVM_POLL_INTERVAL_MS, BLOCK_RANGE_CHUNK, HYPEREVM_CONFIRMACOES) >
- * PROFILE_<FAMILY>_{POLL_MS,IDLE_MAX_MS,MAX_BLOCK_RANGE,CONFIRMATIONS} > the profile.
+ * PROFILE_<FAMILY>_{POLL_MS,IDLE_MAX_MS,MAX_BLOCK_RANGE,CONFIRMATIONS,OVERLAP_BLOCKS} > the profile.
  * Startup prints the effective values and every override found.
  */
 
@@ -34,31 +34,38 @@ export type ChainProfile = {
   maxBlockRange: number;
   /** Blocks kept behind the head (EVM; Solana reads at commitment `finalized`). */
   confirmations: number;
+  /**
+   * Blocks re-read below the cursor in the same eth_getLogs (EVM; chain-rpc.ts):
+   * about a minute of blocks, so a log a lagging node left out is read again
+   * and a reorg below the cursor is noticed. Writes are idempotent.
+   */
+  overlapBlocks: number;
 };
 
-const testnet = (confirmations: number): ChainProfile => ({
+const testnet = (confirmations: number, overlapBlocks: number): ChainProfile => ({
   pollIntervalMs: 30_000,
   idleMaxMs: 300_000,
   maxBlockRange: 10_000,
   confirmations,
+  overlapBlocks,
 });
 
 export const PROFILES: Record<ProfileName, Record<ChainFamily, ChainProfile>> = {
   testnet: {
-    ethereum: testnet(5), // 12 s blocks: 1 min
-    base: testnet(5), // 2 s blocks: 10 s
-    robinhood: testnet(20), // ~250 ms blocks: 5 s
-    hyperevm: testnet(2), // ~1 s blocks, HyperBFT one-block finality
-    tempo: testnet(2), // ~0.5 s blocks, deterministic finality
-    solana: { ...testnet(0), maxBlockRange: 0 },
+    ethereum: testnet(5, 12), // 12 s blocks: 1 min of confirmations, ~2.4 min of overlap
+    base: testnet(5, 30), // 2 s blocks: 10 s, 1 min
+    robinhood: testnet(20, 240), // ~250 ms blocks: 5 s, 1 min
+    hyperevm: testnet(2, 60), // ~1 s blocks, HyperBFT one-block finality
+    tempo: testnet(2, 120), // ~0.5 s blocks, deterministic finality
+    solana: { ...testnet(0, 0), maxBlockRange: 0 },
   },
   mainnet: {
-    ethereum: { pollIntervalMs: 12_000, idleMaxMs: 24_000, maxBlockRange: 10_000, confirmations: 3 },
-    base: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 10 },
-    robinhood: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 40 },
-    hyperevm: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 2 },
-    tempo: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 2 },
-    solana: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 0, confirmations: 0 },
+    ethereum: { pollIntervalMs: 12_000, idleMaxMs: 24_000, maxBlockRange: 10_000, confirmations: 3, overlapBlocks: 12 },
+    base: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 10, overlapBlocks: 30 },
+    robinhood: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 40, overlapBlocks: 240 },
+    hyperevm: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 2, overlapBlocks: 60 },
+    tempo: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 2, overlapBlocks: 120 },
+    solana: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 0, confirmations: 0, overlapBlocks: 0 },
   },
 };
 
@@ -101,6 +108,7 @@ export function chainProfile(network: IndexedNetwork, env: Env = process.env): C
     idleMaxMs: Math.max(pollIntervalMs, positive(env, `${p}IDLE_MAX_MS`, base.idleMaxMs)),
     maxBlockRange: positive(env, `${p}MAX_BLOCK_RANGE`, base.maxBlockRange),
     confirmations: positive(env, `${p}CONFIRMATIONS`, base.confirmations),
+    overlapBlocks: positive(env, `${p}OVERLAP_BLOCKS`, base.overlapBlocks),
   };
 }
 
@@ -121,7 +129,7 @@ export function describeProfiles(env: Env = process.env): string[] {
   const s = (ms: number) => `${ms / 1000} s`;
   const lines = (Object.keys(NETWORK_FAMILY) as IndexedNetwork[]).map((n) => {
     const p = chainProfile(n, env);
-    const evm = n === "solana-devnet" ? "commitment finalized" : `range ${p.maxBlockRange}, confirmations ${p.confirmations}`;
+    const evm = n === "solana-devnet" ? "commitment finalized" : `range ${p.maxBlockRange}, confirmations ${p.confirmations}, overlap ${p.overlapBlocks}`;
     return `profile ${profileName(env)} — ${n}: poll ${s(p.pollIntervalMs)}, idle backoff up to ${s(p.idleMaxMs)}, ${evm}`;
   });
   const set = [...SOURCE_OVERRIDES, ...Object.keys(env).filter((k) => k.startsWith("PROFILE_"))].filter((k) => env[k] !== undefined && env[k] !== "");
