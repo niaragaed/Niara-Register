@@ -55,7 +55,20 @@ function check(c: boolean, d: string) {
   check(redactRpcUrl("https://rpc.hyperliquid-testnet.xyz/evm") === "https://rpc.hyperliquid-testnet.xyz/evm" && redactRpcUrl("https://sepolia.base.org") === "https://sepolia.base.org", "public URLs stay readable");
   const lines = describeRpcSources({ ALCHEMY_API_KEY: KEY, EXCHANGE_TEMPO_RPC_URL: `https://tempo-moderato.g.alchemy.com/v2/${KEY}` }).join("\n");
   check(!lines.includes(KEY) && lines.includes("EXCHANGE_TEMPO_RPC_URL = https://tempo-moderato.g.alchemy.com/***"), "startup lines never contain the key");
-  check(lines.includes("TEMPO_RPC_URL not set → default https://rpc.moderato.tempo.xyz") && lines.includes("EXCHANGE_BASE_SEPOLIA_RPC_URL not set → source off"), "unset variables: default or off");
+  check(
+    lines.includes("TEMPO_RPC_URL not set → not started (needs https://tempo-moderato.g.alchemy.com/v2/<key>)") &&
+      lines.includes("EXCHANGE_BASE_SEPOLIA_RPC_URL not set → not started (needs https://base-sepolia.g.alchemy.com/v2/<key>)") &&
+      !lines.includes("default"),
+    "unset variables: not started, with the Alchemy host they need (no public default)",
+  );
+  const refused = describeRpcSources({ ALCHEMY_API_KEY: KEY, SOLANA_RPC_URL: `https://devnet.helius-rpc.com/?api-key=${KEY}`, HYPEREVM_RPC_URL: `https://base-sepolia.g.alchemy.com/v2/${KEY}` }).join("\n");
+  check(
+    refused.includes("SOLANA_RPC_URL = https://devnet.helius-rpc.com?*** → refused (rpc_not_alchemy; needs https://solana-devnet.g.alchemy.com/v2/<key>)") &&
+      refused.includes("HYPEREVM_RPC_URL = https://base-sepolia.g.alchemy.com/*** → refused (rpc_wrong_network; needs https://hyperliquid-testnet.g.alchemy.com/v2/<key>)") &&
+      !refused.includes(KEY),
+    "a non-Alchemy or wrong-network URL: shown as refused, key hidden",
+  );
+  check(RPC_SOURCES.every((s) => s.network && !("fallback" in s)), "every RPC source names its Alchemy network; none has a fallback");
   check(
     maskSecrets("https://a.example/?api-key=s3cr3t&x=1 https://b.quiknode.pro/t0k3n/ https://mainnet.infura.io/v3/0123456789abcdef0123") ===
       "https://a.example/?api-key=***&x=1 https://b.quiknode.pro/***/ https://mainnet.infura.io/v3/***",

@@ -16,7 +16,7 @@
  *     whole program history is re-read, so FORGED, ALTERED and MISSING are all
  *     complete.
  *   - EVM networks: only the blocks the database rows point to are re-read
- *     (a full rescan of HyperEVM alone would take hours on its public RPC), so
+ *     (a full rescan of HyperEVM alone would take hours), so
  *     FORGED and ALTERED are complete; MISSING only covers other events in
  *     those same blocks. A deleted row in another block is not seen: if in
  *     doubt, rebuild the mirror by re-indexing from the deploy blocks.
@@ -31,9 +31,12 @@
  *   SUPABASE_READ_KEY=<anon / publishable key> \
  *   npx tsx scripts/verify-integrity.ts [--report=report.json]
  *
- * Optional RPCs (defaults are public endpoints): SEPOLIA_RPC_URL, and the
- * indexer's BASE_SEPOLIA_RPC_URL, ROBINHOOD_RPC_URL, HYPEREVM_RPC_URL,
- * TEMPO_RPC_URL, SOLANA_RPC_URL.
+ * RPCs: Alchemy only, like the indexer (rpc-guard.ts); there are no public
+ * defaults. Sepolia: SEPOLIA_RPC_URL (comma-separated), else the Alchemy URL
+ * built from ALCHEMY_API_KEY. The other networks read the indexer's
+ * BASE_SEPOLIA_RPC_URL, ROBINHOOD_RPC_URL, HYPEREVM_RPC_URL, TEMPO_RPC_URL and
+ * SOLANA_RPC_URL. A URL that is not the network's Alchemy endpoint stops the
+ * check with its reason code and host (never the key).
  *
  * Self-test without a database (checks that the comparison catches a forged,
  * an altered and a deleted row): npx tsx scripts/verify-integrity.ts --self-test
@@ -53,6 +56,8 @@ import { createClient } from "@supabase/supabase-js";
 // never uses them (no writes, its own Sepolia RPC), so placeholders are enough
 // and no secret has to be present on the machine running the check.
 process.env.SUPABASE_SERVICE_ROLE_KEY ??= "not-used-by-verify-integrity";
+// Only a real key builds the Sepolia URL below; the placeholder never reaches an RPC.
+const HAS_ALCHEMY_KEY = Boolean(process.env.ALCHEMY_API_KEY);
 process.env.ALCHEMY_API_KEY ??= "not-used-by-verify-integrity";
 process.env.SUPABASE_URL ??= "http://not-used-in-self-test.invalid";
 
@@ -63,6 +68,7 @@ const { createEvmV2Indexer, createSolanaV2Indexer, SOURCE_SOLANA_V2 } = await im
 const { createSolanaIndexer, SOURCE_SOLANA } = await import("../solana");
 const { createPmesSolanaIndexer, SOURCE_PMES_SOLANA } = await import("../pmes-solana");
 const { Tokens } = await import("../tokens");
+const { checkAlchemyRpc, alchemyHost } = await import("../rpc-guard");
 const { toTracked } = await import("../offerings");
 type NewLedgerEntry = import("../db").NewLedgerEntry;
 type NewSignature = import("../db").NewSignature;
@@ -214,11 +220,14 @@ function evmProvider(url: string, chainId: number) {
 }
 
 /**
- * Several RPCs for one network, tried in order. Public endpoints behind a load
- * balancer sometimes answer old blocks with "pruned history unavailable"; the
- * next one is tried then. Rate limits are left to the indexer's backoff.
+ * Several RPCs for one network, tried in order (an endpoint that answers old
+ * blocks with "pruned history unavailable" moves on to the next). Every URL
+ * must be the network's Alchemy endpoint. Rate limits are left to the
+ * indexer's backoff.
  */
-function fallbackProvider(urls: string[], chainId: number) {
+function fallbackProvider(network: string, urls: string[], chainId: number) {
+  if (urls.length === 0) urls = [""];
+  for (const u of urls) requireAlchemy(network, u);
   const providers = urls.map((u) => evmProvider(u, chainId));
   const attempt = async <T,>(fn: (p: ethers.JsonRpcProvider) => Promise<T>): Promise<T> => {
     let last: unknown;
@@ -240,11 +249,18 @@ function fallbackProvider(urls: string[], chainId: number) {
   };
 }
 
-// Sepolia: archive-capable public RPCs first (publicnode answers some old blocks with "pruned history").
-const SEPOLIA_RPCS = (process.env.SEPOLIA_RPC_URL ?? "https://rpc.sepolia.ethpandaops.io,https://ethereum-sepolia-rpc.publicnode.com")
-  .split(",")
-  .map((s) => s.trim())
-  .filter(Boolean);
+/** Stops on a URL that is not the network's Alchemy endpoint: reason code and host only. */
+function requireAlchemy(network: string, url: string): void {
+  const r = checkAlchemyRpc(network, url);
+  if (r) throw new Error(`${r.reason} network=${network} host=${r.host ?? "-"} expected=${alchemyHost(network) ?? "-"}`);
+}
+
+// Sepolia: SEPOLIA_RPC_URL (comma-separated Alchemy URLs), else ALCHEMY_API_KEY's URL.
+const SEPOLIA_RPCS = process.env.SEPOLIA_RPC_URL
+  ? process.env.SEPOLIA_RPC_URL.split(",").map((s) => s.trim()).filter(Boolean)
+  : HAS_ALCHEMY_KEY
+    ? [config.rpcUrl]
+    : [];
 
 /** Blocks the database rows point to, per EVM network. */
 function targetBlocks(tables: Record<TableName, Row[]>): Map<string, Set<number>> {
@@ -274,7 +290,7 @@ async function derive(blocks: Map<string, Set<number>>, log: (s: string) => void
 
   // Sepolia: SMEs ledger, offerings (orchestrator), signatures v1.
   {
-    const provider = fallbackProvider(SEPOLIA_RPCS, 11155111);
+    const provider = fallbackProvider("sepolia", SEPOLIA_RPCS, 11155111);
     const sepoliaBlocks = blocks.get("sepolia") ?? new Set<number>();
     tips.sepolia = await provider.getBlockNumber();
     const seedStart = Math.min(...seedOfferings().map((r) => Number(r.bloco_criacao))) - 1;
@@ -305,7 +321,7 @@ async function derive(blocks: Map<string, Set<number>>, log: (s: string) => void
   // Other EVM networks: signatures v1 and v2 (registry + transferable records).
   for (const n of config.extraEvmNetworks) {
     const nb = blocks.get(n.network) ?? new Set<number>();
-    const provider = fallbackProvider([n.rpcUrl], n.chainId);
+    const provider = fallbackProvider(n.network, [n.rpcUrl], n.chainId);
     tips[n.network] = await provider.getBlockNumber();
     const idx = createEvmSignatureIndexer({
       network: n.network,
@@ -325,7 +341,7 @@ async function derive(blocks: Map<string, Set<number>>, log: (s: string) => void
   }
   for (const n of config.v2.evm) {
     const nb = blocks.get(n.network) ?? new Set<number>();
-    const provider = n.network === "sepolia" ? fallbackProvider(SEPOLIA_RPCS, n.chainId) : fallbackProvider([n.rpcUrl], n.chainId);
+    const provider = fallbackProvider(n.network, n.network === "sepolia" ? SEPOLIA_RPCS : [n.rpcUrl], n.chainId);
     tips[n.network] ??= await provider.getBlockNumber();
     const idx = createEvmV2Indexer({
       network: n.network,
@@ -347,6 +363,7 @@ async function derive(blocks: Map<string, Set<number>>, log: (s: string) => void
   }
 
   // Solana: whole program histories.
+  requireAlchemy("solana-devnet", config.solana.rpcUrl);
   const solana = () =>
     new Connection(config.solana.rpcUrl, { commitment: "finalized", disableRetryOnRateLimit: true }) as unknown as never;
   tips["solana-devnet"] = await new Connection(config.solana.rpcUrl, "finalized").getSlot("finalized");

@@ -347,7 +347,7 @@ function participant(label: string, idx: { cycle(): Promise<{ saved: number; upT
         if (sig !== undefined) stored = sig;
       },
     };
-    const cfg = { kind: "solana" as const, network: "solana-devnet" as const, source: "exchange-solana-devnet", enabled: true, missing: [], rpcUrl: "mock://", programId: "11111111111111111111111111111111", startSlot: 1, pollIntervalMs: 1, idleMaxMs: 1 };
+    const cfg = { kind: "solana" as const, network: "solana-devnet" as const, source: "exchange-solana-devnet", enabled: true, missing: [], rpcRefusal: null, rpcVariable: "EXCHANGE_SOLANA_RPC_URL", rpcUrl: "mock://", programId: "11111111111111111111111111111111", startSlot: 1, pollIntervalMs: 1, idleMaxMs: 1 };
     const src = createSolanaSettlementSource({ cfg, rpc, db, backoff, sleep });
     await src.start();
     await src.cycle();

@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:http";
-import { EXCHANGE_NETWORKS, isExchangeNetwork, type ExchangeConfig, type ExchangeNetwork } from "./exchange-config";
+import { EXCHANGE_NETWORKS, isExchangeNetwork, sourceActive, type ExchangeConfig, type ExchangeNetwork } from "./exchange-config";
 import type { ExchangeDbClient, StoredSettlement } from "./exchange-db";
 
 /**
@@ -142,7 +142,7 @@ export function createApiHandler(deps: Deps) {
         const networks = EXCHANGE_NETWORKS.map((network, i) => {
           const s = sources.find((x) => x.network === network)!;
           const c = cursors.get(s.source);
-          const active = deps.cfg.indexerEnabled && s.enabled && s.missing.length === 0;
+          const active = sourceActive(deps.cfg, s);
           const head = active ? heads[i] : null;
           return {
             network,

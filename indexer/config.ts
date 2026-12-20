@@ -185,7 +185,9 @@ export const config = {
   // of the EVM batch (see solana.ts). SOLANA_DESATIVADO=1 turns off only this source.
   solana: {
     enabled: process.env.SOLANA_DESATIVADO !== "1",
-    rpcUrl: process.env.SOLANA_RPC_URL ?? "https://api.devnet.solana.com",
+    // Alchemy only (rpc-guard.ts): https://solana-devnet.g.alchemy.com/v2/<key>. Unset
+    // or not Alchemy → the three Solana Register sources do not start.
+    rpcUrl: process.env.SOLANA_RPC_URL ?? "",
     programId: process.env.SOLANA_PROGRAM_ID ?? "9RPHqLouFjoUbPdcmA1GyHMeDoWvjZMuCyYFPBWLmTcR",
     // Slot of the program deploy on devnet (solana program show): the starting
     // point when there is no saved checkpoint.
@@ -217,9 +219,8 @@ export const config = {
       network: "base-sepolia",
       prefix: "BASE",
       chainId: 84532,
-      // Base's public RPC is enough for the Register's volume; for more
-      // headroom, an Alchemy/QuickNode RPC in BASE_SEPOLIA_RPC_URL.
-      rpcUrl: process.env.BASE_SEPOLIA_RPC_URL ?? "https://sepolia.base.org",
+      // Alchemy only (rpc-guard.ts): https://base-sepolia.g.alchemy.com/v2/<key>.
+      rpcUrl: process.env.BASE_SEPOLIA_RPC_URL ?? "",
       // Source: niara-contracts-Register, broadcast/DeployRegistro.s.sol/84532/run-latest.json
       // (block 47915732 = 0x2db22d4). Same address as Sepolia: same wallet, same nonce.
       address: "0x5627857ee73f37d6da96530ed08c07339dd9d93a",
@@ -229,9 +230,8 @@ export const config = {
       network: "robinhood-testnet",
       prefix: "ROBINHOOD",
       chainId: 46630,
-      // Robinhood Chain Testnet public RPC (docs.robinhood.com/chain/connecting);
-      // for more headroom, the Alchemy one in ROBINHOOD_RPC_URL.
-      rpcUrl: process.env.ROBINHOOD_RPC_URL ?? "https://rpc.testnet.chain.robinhood.com",
+      // Alchemy only (rpc-guard.ts): https://robinhood-testnet.g.alchemy.com/v2/<key>.
+      rpcUrl: process.env.ROBINHOOD_RPC_URL ?? "",
       // Source: niara-contracts-Register, broadcast/DeployRegistro.s.sol/46630/run-latest.json
       address: "0x5627857ee73f37d6da96530ed08c07339dd9d93a",
       // block 131998737 = 0x7de2411; same address as the other networks (same wallet, nonce 0).
@@ -241,8 +241,8 @@ export const config = {
       network: "hyperevm-testnet",
       prefix: "HYPEREVM",
       chainId: 998,
-      // Official HyperEVM Testnet RPC (hyperliquid.gitbook.io → HyperEVM).
-      rpcUrl: process.env.HYPEREVM_RPC_URL ?? "https://rpc.hyperliquid-testnet.xyz/evm",
+      // Alchemy only (rpc-guard.ts): https://hyperliquid-testnet.g.alchemy.com/v2/<key>.
+      rpcUrl: process.env.HYPEREVM_RPC_URL ?? "",
       // Source: niara-contracts-Register, broadcast/DeployRegistro.s.sol/998/run-latest.json
       address: "0x5627857ee73f37d6da96530ed08c07339dd9d93a",
       // block 66500325 = 0x3f6b6e5; same address as the other networks (same wallet, nonce 0).
@@ -258,8 +258,8 @@ export const config = {
       network: "tempo-testnet",
       prefix: "TEMPO",
       chainId: 42431,
-      // Tempo Testnet (Moderato): tempo.xyz/developers/docs/quickstart/connection-details
-      rpcUrl: process.env.TEMPO_RPC_URL ?? "https://rpc.moderato.tempo.xyz",
+      // Tempo Testnet (Moderato). Alchemy only (rpc-guard.ts): https://tempo-moderato.g.alchemy.com/v2/<key>.
+      rpcUrl: process.env.TEMPO_RPC_URL ?? "",
       // Source: niara-contracts-Register, broadcast/DeployRegistro.s.sol/42431/run-latest.json
       address: "0x5627857ee73f37d6da96530ed08c07339dd9d93a",
       // block 38942339 = 0x2523683; same address as the other networks (same wallet, nonce 0).
@@ -293,7 +293,7 @@ export const config = {
         v2RetiredAt: 1793128541,
         prefix: "BASE",
         chainId: 84532,
-        rpcUrl: process.env.BASE_SEPOLIA_RPC_URL ?? "https://sepolia.base.org",
+        rpcUrl: process.env.BASE_SEPOLIA_RPC_URL ?? "",
       }),
       v2EvmNetwork({
         network: "robinhood-testnet",
@@ -303,7 +303,7 @@ export const config = {
         v2RetiredAt: 1793128552,
         prefix: "ROBINHOOD",
         chainId: 46630,
-        rpcUrl: process.env.ROBINHOOD_RPC_URL ?? "https://rpc.testnet.chain.robinhood.com",
+        rpcUrl: process.env.ROBINHOOD_RPC_URL ?? "",
       }),
       v2EvmNetwork({
         network: "hyperevm-testnet",
@@ -313,7 +313,7 @@ export const config = {
         v2RetiredAt: 1793129011,
         prefix: "HYPEREVM",
         chainId: 998,
-        rpcUrl: process.env.HYPEREVM_RPC_URL ?? "https://rpc.hyperliquid-testnet.xyz/evm",
+        rpcUrl: process.env.HYPEREVM_RPC_URL ?? "",
         // Profile values, as for hyperevm-testnet above.
       }),
       v2EvmNetwork({
@@ -324,7 +324,7 @@ export const config = {
         v2RetiredAt: 1793129021,
         prefix: "TEMPO",
         chainId: 42431,
-        rpcUrl: process.env.TEMPO_RPC_URL ?? "https://rpc.moderato.tempo.xyz",
+        rpcUrl: process.env.TEMPO_RPC_URL ?? "",
       }),
     ],
     solana: {

@@ -1,6 +1,7 @@
 import { hostname } from "node:os";
 import { randomBytes } from "node:crypto";
-import type { ExchangeConfig } from "./exchange-config";
+import { sourceActive, type ExchangeConfig } from "./exchange-config";
+import { refusalLine } from "./rpc-guard";
 import type { ExchangeDbClient } from "./exchange-db";
 import { createEvmSettlementSource } from "./exchange-evm";
 import { createSolanaSettlementSource } from "./exchange-solana";
@@ -45,9 +46,12 @@ export function startExchangeIndexer(deps: {
       console.log(`[exchange] ${s.network}: disabled`);
     } else if (s.missing.length > 0) {
       console.warn(`[exchange] ${s.network}: not configured — missing ${s.missing.join(", ")}; skipped`);
+    } else if (s.rpcRefusal) {
+      // Host only: Alchemy keys are in the URL path, never in the host.
+      console.error(refusalLine("[exchange]", s.source, s.rpcVariable, s.network, s.rpcRefusal));
     }
   }
-  const active = cfg.indexerEnabled ? cfg.sources.filter((s) => s.enabled && s.missing.length === 0) : [];
+  const active = cfg.sources.filter((s) => sourceActive(cfg, s));
   if (active.length === 0) return { holder, stop: async () => {} };
 
   async function run(

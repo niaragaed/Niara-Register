@@ -1,4 +1,5 @@
 import { chainProfile } from "./profiles";
+import { checkAlchemyRpc, type RpcRefusal } from "./rpc-guard";
 /**
  * Niara Exchange settlement sources: one per network, configured only from
  * environment variables. No contract address or RPC URL is hard-coded here:
@@ -43,6 +44,10 @@ export type EvmExchangeConfig = {
   enabled: boolean;
   /** Names of required variables that are missing (empty = configured). */
   missing: string[];
+  /** Set when the RPC URL is not this network's Alchemy endpoint (rpc-guard.ts): the source does not start. */
+  rpcRefusal: RpcRefusal | null;
+  /** Name of the RPC variable, for the startup lines. */
+  rpcVariable: string;
   rpcUrl: string;
   settlement: string;
   cashbackDistributor: string;
@@ -77,6 +82,8 @@ export type SolanaExchangeConfig = {
   source: string;
   enabled: boolean;
   missing: string[];
+  rpcRefusal: RpcRefusal | null;
+  rpcVariable: string;
   rpcUrl: string;
   programId: string;
   /** Slot of the program deploy: the cursor when there is none. */
@@ -142,6 +149,8 @@ function evmNetwork(
     chainId: base.chainId,
     enabled,
     missing,
+    rpcRefusal: rpcUrl ? checkAlchemyRpc(base.network, rpcUrl) : null,
+    rpcVariable: `${p}_RPC_URL`,
     rpcUrl,
     settlement,
     cashbackDistributor,
@@ -174,6 +183,8 @@ export function loadExchangeConfig(env: Env = process.env) {
     source: "exchange-solana-devnet",
     enabled: !flag(env, "EXCHANGE_SOLANA_DISABLED"),
     missing: solanaMissing,
+    rpcRefusal: solanaRpc ? checkAlchemyRpc("solana-devnet", solanaRpc) : null,
+    rpcVariable: "EXCHANGE_SOLANA_RPC_URL",
     rpcUrl: solanaRpc,
     programId,
     startSlot: startSlotRaw && /^\d+$/.test(startSlotRaw) ? Number(startSlotRaw) : 0,
@@ -221,6 +232,11 @@ export function loadExchangeConfig(env: Env = process.env) {
 }
 
 export type ExchangeConfig = ReturnType<typeof loadExchangeConfig>;
+
+/** A source runs only when enabled, fully configured and on its network's Alchemy endpoint. */
+export function sourceActive(cfg: { indexerEnabled: boolean }, s: ExchangeSourceConfig): boolean {
+  return cfg.indexerEnabled && s.enabled && s.missing.length === 0 && s.rpcRefusal === null;
+}
 
 export function isExchangeNetwork(value: string): value is ExchangeNetwork {
   return (EXCHANGE_NETWORKS as string[]).includes(value);

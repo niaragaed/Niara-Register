@@ -150,6 +150,11 @@ dashboard figures are the Dec 3–19 steady state unless noted.
 
 ### Gaps and findings
 
+> Gaps 1 and 2 are closed by the Alchemy-only guard (`rpc-guard.ts`, README "RPC variables"):
+> the public defaults are gone, and a Register or Exchange source whose URL is not its network's
+> Alchemy endpoint logs `rpc_not_alchemy` (host only) and does not start. The line references
+> below are to the code as it was when this was written.
+
 1. **The Register's own Solana loops are not on this Alchemy app.** `getSignaturesForAddress`
    and `getSlot` have the same call count (2,711/day, one 31.9 s loop). Only
    `exchange-solana.ts:131` plus `:51` call both once per cycle. The three Register Solana loops

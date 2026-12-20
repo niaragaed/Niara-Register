@@ -176,7 +176,7 @@ const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
   // ── EVM loop: finalized head, adaptive ranges, cursor ───────────────────────────
   console.log("\n— EVM source loop —");
   const env = {
-    EXCHANGE_BASE_SEPOLIA_RPC_URL: "http://rpc.invalid",
+    EXCHANGE_BASE_SEPOLIA_RPC_URL: "https://base-sepolia.g.alchemy.com/v2/test-key",
     EXCHANGE_BASE_SEPOLIA_SETTLEMENT: SETTLEMENT,
     EXCHANGE_BASE_SEPOLIA_CASHBACK_DISTRIBUTOR: DISTRIBUTOR,
     EXCHANGE_BASE_SEPOLIA_START_BLOCK: "62176000",
@@ -355,7 +355,7 @@ const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
   // ── Solana loop ─────────────────────────────────────────────────────────────────
   console.log("\n— Solana source loop —");
   const solCfg = loadExchangeConfig({
-    EXCHANGE_SOLANA_RPC_URL: "http://rpc.invalid",
+    EXCHANGE_SOLANA_RPC_URL: "https://solana-devnet.g.alchemy.com/v2/test-key",
     EXCHANGE_SOLANA_PROGRAM_ID: PROGRAM,
     EXCHANGE_SOLANA_START_SLOT: "524000000",
   }).sources[0] as SolanaExchangeConfig;
@@ -394,7 +394,7 @@ const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
   console.log("\n— read API —");
   const stored: StoredSettlement[] = [...m4.rows.values(), ...m1.rows.values()].map((x, i) => ({ ...x, id: i + 1, indexed_at: "" }));
   const sorted = [...stored].sort((a, b) => b.block_time.localeCompare(a.block_time) || b.id - a.id);
-  const cfg = loadExchangeConfig({ ...env, EXCHANGE_SOLANA_RPC_URL: "x", EXCHANGE_SOLANA_PROGRAM_ID: PROGRAM, EXCHANGE_SOLANA_START_SLOT: "1" });
+  const cfg = loadExchangeConfig({ ...env, EXCHANGE_SOLANA_RPC_URL: "https://solana-devnet.g.alchemy.com/v2/test-key", EXCHANGE_SOLANA_PROGRAM_ID: PROGRAM, EXCHANGE_SOLANA_START_SLOT: "1" });
   const handle = createApiHandler({
     cfg,
     db: {

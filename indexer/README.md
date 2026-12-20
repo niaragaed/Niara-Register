@@ -68,14 +68,14 @@ On the `mainnet` profile (4 s polling) every daily budget hits the allocation / 
 
 The same `RegistroAssinaturas` (`0x5627…d93a`) on **Base Sepolia**, **Robinhood Chain Testnet** (chain ID 46630), **HyperEVM Testnet** (chain ID 998) and **Tempo Testnet** (chain ID 42431). Each network has its own provider (without ethers' silent retry), its own checkpoint (`<network>-assinaturas`) and its own loop, running in parallel with Sepolia and Solana. Each cycle goes from the checkpoint up to `head − confirmations`, in chunks, up to 20 chunks, saving the checkpoint after each chunk. The date comes from the event's own `timestamp` field.
 
-| Network | Default RPC | Chunk | Confirmations | Migration |
+| Network | RPC (Alchemy only, required) | Chunk | Confirmations | Migration |
 |---|---|---|---|---|
-| `base-sepolia` | `https://sepolia.base.org` | profile (10,000) | profile (5) | 006 |
-| `robinhood-testnet` | `https://rpc.testnet.chain.robinhood.com` | profile (10,000) | profile (20; ~250 ms blocks) | 007 |
-| `hyperevm-testnet` | `https://rpc.hyperliquid-testnet.xyz/evm` | profile (10,000) | profile (2) | 008 |
-| `tempo-testnet` | `https://rpc.moderato.tempo.xyz` (~0.5 s blocks, deterministic finality) | profile (10,000) | profile (2) | 009 |
+| `base-sepolia` | `BASE_SEPOLIA_RPC_URL` = `https://base-sepolia.g.alchemy.com/v2/<key>` | profile (10,000) | profile (5) | 006 |
+| `robinhood-testnet` | `ROBINHOOD_RPC_URL` = `https://robinhood-testnet.g.alchemy.com/v2/<key>` | profile (10,000) | profile (20; ~250 ms blocks) | 007 |
+| `hyperevm-testnet` | `HYPEREVM_RPC_URL` = `https://hyperliquid-testnet.g.alchemy.com/v2/<key>` | profile (10,000) | profile (2) | 008 |
+| `tempo-testnet` | `TEMPO_RPC_URL` = `https://tempo-moderato.g.alchemy.com/v2/<key>` (~0.5 s blocks, deterministic finality) | profile (10,000) | profile (2) | 009 |
 
-Chunk and confirmations come from the [network profile](#network-profiles-profilests). The public defaults above cap `eth_getLogs` lower (Base 200 blocks; HyperEVM 50 blocks with a 5 s timeout); the adaptive range finds that cap by itself. Alchemy is the RPC to use: `BASE_SEPOLIA_RPC_URL`, `ROBINHOOD_RPC_URL`, `HYPEREVM_RPC_URL`, `TEMPO_RPC_URL`.
+Chunk and confirmations come from the [network profile](#network-profiles-profilests). There is no public default: a network whose variable is unset or not its Alchemy endpoint does not start (see [RPC variables](#rpc-variables)); the others run. The adaptive range adopts any lower cap the provider states in its refusal.
 
 Run a network's migration **before** deploying the indexer with that network.
 
@@ -99,7 +99,7 @@ Documents are idempotent per `(rede, hash_sha256)`, which requires `supabase/mig
 
 | Variable | Default | |
 |---|---|---|
-| `SOLANA_RPC_URL` | `https://api.devnet.solana.com` | The public RPC has a low rate limit; a free Helius or QuickNode endpoint works better. Shared by both Solana sources. |
+| `SOLANA_RPC_URL` | (required) | `https://solana-devnet.g.alchemy.com/v2/<key>`. Alchemy only: unset or another host → the three Solana Register sources (`solana-assinaturas`, `solana-v2`, `pmes-solana`) do not start. |
 | `SOLANA_PROGRAM_ID` | `9RPHqLouFjoUbPdcmA1GyHMeDoWvjZMuCyYFPBWLmTcR` | Register program |
 | `SOLANA_START_SLOT` | `509235000` | Deploy slot; starting point when there is no checkpoint |
 | `SOLANA_POLL_INTERVAL_MS` | profile (`30000`) | Base interval; idle backoff from the profile |
@@ -176,7 +176,7 @@ Run migration 016 in the Register's Supabase project (`niara-register-dev`) **be
 
 **Backfill throughput.** One cycle keeps fetching ranges until the cursor reaches the safe head (the `finalized` block, or latest − confirmations) or the cycle budget is spent, instead of one range per poll; a cycle that stops on the budget starts the next one at once. The range is adaptive (`chunking.ts`): it doubles after 3 successful ranges up to `MAX_BLOCK_RANGE`, and is halved, down to `MIN_BLOCK_RANGE`, when the RPC refuses it or times out (the same classification as the Register's loops, with a wait after each timeout). These settings are separate from the Register's `BLOCK_RANGE_CHUNK`. A limit the provider states in its refusal (Alchemy free tier: HTTP 400 `-32600 … up to a 10 block range … should work: [a, b]`; Base public RPC: HTTP 413 `-32614 eth_getLogs is limited to a 200 range`) becomes the range's ceiling at once. Any other failure that is not a 429 or an unreachable node also halves the range, so an unknown provider message cannot freeze a source. The cursor is saved after every successful range.
 
-**Pick the RPC by its `eth_getLogs` range, not its brand.** Measured read-only on 2026-11-27: Alchemy's free tier caps every network at 10 blocks per call (about 50–70 blocks/s here); `https://sepolia.base.org` accepts 200; `https://rpc.moderato.tempo.xyz` accepted 20,000 (about 40,000 blocks/s). While behind, the source logs a progress line every `PROGRESS_EVERY_CHUNKS` ranges: block, head, blocks behind, blocks/s, current range and ETA.
+**`eth_getLogs` range.** Alchemy is the only provider (`rpc-guard.ts`). Measured read-only on 2026-11-27: Alchemy's free tier caps every network at 10 blocks per call (about 50–70 blocks/s here); the stated cap becomes the range's ceiling at once. While behind, the source logs a progress line every `PROGRESS_EVERY_CHUNKS` ranges: block, head, blocks behind, blocks/s, current range and ETA.
 
 | Variable (prefix `EXCHANGE_{BASE_SEPOLIA, ROBINHOOD, TEMPO, HYPEREVM}_`) | Default | |
 |---|---|---|
@@ -187,29 +187,47 @@ Run migration 016 in the Register's Supabase project (`niara-register-dev`) **be
 | `PROGRESS_EVERY_CHUNKS` (all networks: `EXCHANGE_PROGRESS_EVERY_CHUNKS`) | `50` | Progress line every N ranges while behind; `0` turns it off |
 | `RANGE_INTERVAL_MS` | `0` (HyperEVM `1000`) | Pause between ranges of a cycle |
 
-Expected backfill time is bounded by the provider, not by this code: it is the remaining blocks ÷ (range ÷ the `eth_getLogs` round trip). On a public RPC answering an empty range in about 0.5 s, and with the provider accepting the ceiling, that is roughly: Base Sepolia 4.8 M blocks ≈ 4 min at 10,000 per call (≈ 20 min if the provider caps at 2,000; ≈ 3 h if it caps at 200); Robinhood 4.5 M ≈ 2 min at 20,000 (≈ 7.5 min at a 5,000 cap); Tempo 1.7 M ≈ 1.5 min at 10,000. These are estimates from the observed block counts, not measurements; the progress line gives the real figure per network.
+Expected backfill time is bounded by the provider, not by this code: it is the remaining blocks ÷ (range ÷ the `eth_getLogs` round trip). On an RPC answering an empty range in about 0.5 s, and with the provider accepting the ceiling, that is roughly: Base Sepolia 4.8 M blocks ≈ 4 min at 10,000 per call (≈ 20 min if the provider caps at 2,000; ≈ 3 h if it caps at 200); Robinhood 4.5 M ≈ 2 min at 20,000 (≈ 7.5 min at a 5,000 cap); Tempo 1.7 M ≈ 1.5 min at 10,000. These are estimates from the observed block counts, not measurements; the progress line gives the real figure per network.
 
 Optional: `<PREFIX>FINALITY` (`finalized`, the default, or `depth`), `<PREFIX>CONFIRMATIONS` (depth mode, and the fallback when an RPC rejects the `finalized` tag), `<PREFIX>MAX_BLOCK_RANGE`, `<PREFIX>MIN_BLOCK_RANGE`, `<PREFIX>CYCLE_BUDGET_MS`, `<PREFIX>PROGRESS_EVERY_CHUNKS`, `<PREFIX>RANGES_PER_CYCLE`, `<PREFIX>RANGE_INTERVAL_MS`, `<PREFIX>POLL_INTERVAL_MS`, `<PREFIX>DISABLED=1`; `EXCHANGE_SOLANA_POLL_INTERVAL_MS`, `EXCHANGE_SOLANA_DISABLED=1`; `EXCHANGE_POLL_INTERVAL_MS` (all networks, default: the profile's base interval, with its idle backoff); `EXCHANGE_INDEXER_DISABLED=1` (every settlement source off; the API keeps running); `EXCHANGE_LEASE_TTL_SECONDS` (default 90).
 
 ## RPC variables
 
-Each source reads exactly one variable for its RPC. At startup the indexer prints one line per row below (`[indexer] RPC — …`) with the URL redacted (scheme and host only; path and query hidden), and warns about any `*_RPC_URL` variable that nothing reads: a misspelt name is otherwise ignored and the source silently uses its default (or stays off). `rpc-sources.ts` holds the table; `test/rpc-sources.test.ts` checks it against the config.
+**Alchemy is the only RPC provider** (`rpc-guard.ts`). Each source reads exactly one variable, which must be the Alchemy endpoint of that source's network: `https://<slug>.g.alchemy.com/v2/<key>`. There are no public defaults. At startup:
 
-| Sources | Variable | When not set |
+- one line per row below, `[indexer] RPC — <sources>: <VARIABLE> = https://<host>/***` (path and query hidden), with `→ refused (<reason>; needs https://<slug>.g.alchemy.com/v2/<key>)` or `not set → not started (needs …)` when it will not run;
+- for each refused Register variable, one line `[indexer] rpc_not_alchemy sources=<sources> variable=<VARIABLE> host=<host> expected=<slug>.g.alchemy.com — not started` (Exchange sources: the same with `[exchange]`). The reason is `rpc_not_alchemy` (another host, or not https), `rpc_wrong_network` (another network's Alchemy host), `rpc_no_key` (no `/v2/<key>` path) or `rpc_missing` (unset). The line carries the host only: the key, the path and the query never reach the log;
+- the refused sources do not start; every other source runs;
+- a warning for any `*_RPC_URL` variable that nothing reads (a misspelt name is otherwise ignored).
+
+`rpc-sources.ts` holds the table; `test/rpc-sources.test.ts` checks it against the config and `test/rpc-guard.test.ts` checks the guard.
+
+| Sources | Variable | Alchemy endpoint (slug) |
 |---|---|---|
-| Ethereum Sepolia v1 (`pmes`, `orquestrador`, `assinaturas`) and `sepolia-v2` | `ALCHEMY_API_KEY` (the key; the URL is `eth-sepolia.g.alchemy.com/v2/<key>`) | required |
-| `base-sepolia-assinaturas`, `base-sepolia-v2` | `BASE_SEPOLIA_RPC_URL` | `https://sepolia.base.org` |
-| `robinhood-testnet-assinaturas`, `robinhood-testnet-v2` | `ROBINHOOD_RPC_URL` | `https://rpc.testnet.chain.robinhood.com` |
-| `hyperevm-testnet-assinaturas`, `hyperevm-testnet-v2` | `HYPEREVM_RPC_URL` | `https://rpc.hyperliquid-testnet.xyz/evm` |
-| `tempo-testnet-assinaturas`, `tempo-testnet-v2` | `TEMPO_RPC_URL` | `https://rpc.moderato.tempo.xyz` |
-| `solana`, `solana-v2`, `pmes-solana` | `SOLANA_RPC_URL` | `https://api.devnet.solana.com` |
-| `exchange-solana-devnet` | `EXCHANGE_SOLANA_RPC_URL` | source not configured |
-| `exchange-base-sepolia` | `EXCHANGE_BASE_SEPOLIA_RPC_URL` | source not configured |
-| `exchange-robinhood-testnet` | `EXCHANGE_ROBINHOOD_RPC_URL` | source not configured |
-| `exchange-tempo-testnet` | `EXCHANGE_TEMPO_RPC_URL` | source not configured |
-| `exchange-hyperevm-testnet` | `EXCHANGE_HYPEREVM_RPC_URL` (not `EXCHANGE_HYPERLIQUID_…`) | source not configured |
+| Ethereum Sepolia v1 (`pmes`, `orquestrador`, `assinaturas`) and `sepolia-v2` | `ALCHEMY_API_KEY` (the key only; the code builds the URL) | `https://eth-sepolia.g.alchemy.com/v2/<key>` (`eth-sepolia`) |
+| `base-sepolia-assinaturas`, `base-sepolia-v2` | `BASE_SEPOLIA_RPC_URL` | `https://base-sepolia.g.alchemy.com/v2/<key>` (`base-sepolia`) |
+| `robinhood-testnet-assinaturas`, `robinhood-testnet-v2` | `ROBINHOOD_RPC_URL` | `https://robinhood-testnet.g.alchemy.com/v2/<key>` (`robinhood-testnet`) |
+| `hyperevm-testnet-assinaturas`, `hyperevm-testnet-v2` | `HYPEREVM_RPC_URL` | `https://hyperliquid-testnet.g.alchemy.com/v2/<key>` (`hyperliquid-testnet`) |
+| `tempo-testnet-assinaturas`, `tempo-testnet-v2` | `TEMPO_RPC_URL` | `https://tempo-moderato.g.alchemy.com/v2/<key>` (`tempo-moderato`) |
+| `solana-assinaturas`, `solana-v2`, `pmes-solana` | `SOLANA_RPC_URL` | `https://solana-devnet.g.alchemy.com/v2/<key>` (`solana-devnet`) |
+| `exchange-solana-devnet` | `EXCHANGE_SOLANA_RPC_URL` | `https://solana-devnet.g.alchemy.com/v2/<key>` (`solana-devnet`) |
+| `exchange-base-sepolia` | `EXCHANGE_BASE_SEPOLIA_RPC_URL` | `https://base-sepolia.g.alchemy.com/v2/<key>` (`base-sepolia`) |
+| `exchange-robinhood-testnet` | `EXCHANGE_ROBINHOOD_RPC_URL` | `https://robinhood-testnet.g.alchemy.com/v2/<key>` (`robinhood-testnet`) |
+| `exchange-tempo-testnet` | `EXCHANGE_TEMPO_RPC_URL` | `https://tempo-moderato.g.alchemy.com/v2/<key>` (`tempo-moderato`) |
+| `exchange-hyperevm-testnet` | `EXCHANGE_HYPEREVM_RPC_URL` (not `EXCHANGE_HYPERLIQUID_…`) | `https://hyperliquid-testnet.g.alchemy.com/v2/<key>` (`hyperliquid-testnet`) |
 
-`SEPOLIA_RPC_URL` is read only by `scripts/verify-integrity.ts`. The log mask (`safe-log.ts`) hides Alchemy `/v2/<key>`, Infura `/v3/<key>`, QuickNode tokens and `?api-key=` / `?key=` / `?token=` query values.
+The slugs are from Alchemy's chain table, https://www.alchemy.com/docs/reference/node-supported-chains (read 2026-12-20):
+
+> | Ethereum | Ethereum Sepolia | https://eth-sepolia.g.alchemy.com/v2/API_KEY |
+> | Base | Base Sepolia | https://base-sepolia.g.alchemy.com/v2/API_KEY |
+> | Robinhood Chain | Robinhood Testnet | https://robinhood-testnet.g.alchemy.com/v2/API_KEY |
+> | HyperEVM | Hyperliquid Testnet | https://hyperliquid-testnet.g.alchemy.com/v2/API_KEY |
+> | Tempo | Tempo Moderato | https://tempo-moderato.g.alchemy.com/v2/API_KEY |
+> | Solana | Solana Devnet | https://solana-devnet.g.alchemy.com/v2/API_KEY |
+
+If the key's Alchemy app restricts networks, enable each network above in the Alchemy dashboard: the guard checks the URL, not the dashboard, so a network the app does not serve starts and then fails its requests.
+
+`SEPOLIA_RPC_URL` (comma-separated Alchemy Sepolia URLs; default: the `ALCHEMY_API_KEY` URL) is read only by `scripts/verify-integrity.ts`, which refuses non-Alchemy URLs the same way. The log mask (`safe-log.ts`) hides Alchemy `/v2/<key>`, Infura `/v3/<key>`, QuickNode tokens and `?api-key=` / `?key=` / `?token=` query values.
 
 ## Tests
 

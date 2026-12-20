@@ -1,4 +1,4 @@
-import type { ExchangeConfig, ExchangeNetwork } from "./exchange-config";
+import { sourceActive, type ExchangeConfig, type ExchangeNetwork } from "./exchange-config";
 import { readSafeHead } from "./exchange-evm";
 import { createJsonRpc, type JsonRpc } from "./exchange-rpc";
 
@@ -24,7 +24,7 @@ export function createHeadReader(
 
   async function fetchHead(network: ExchangeNetwork): Promise<number | null> {
     const s = cfg.sources.find((x) => x.network === network);
-    if (!s || !cfg.indexerEnabled || !s.enabled || s.missing.length > 0) return null;
+    if (!s || !sourceActive(cfg, s)) return null;
     const rpc = rpcFor(s.rpcUrl, network);
     if (s.kind === "solana") return Number(await rpc<number>("getSlot", [{ commitment: "finalized" }]));
     return readSafeHead(s, rpc);

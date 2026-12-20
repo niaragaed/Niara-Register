@@ -18,6 +18,7 @@ import { startExchangeIndexer } from "./exchange";
 import { startApiServer } from "./exchange-api";
 import { createHeadReader } from "./exchange-head";
 import { logRpcSources, redactRpcUrl } from "./rpc-sources";
+import { createRpcGate } from "./rpc-guard";
 import { chainProfile, describeProfiles, profileName, type IndexedNetwork } from "./profiles";
 import { createSharedEvmRpc, type SharedEvmRpc } from "./chain-rpc";
 import { createChainTick, runChainLoop, type ChainParticipant } from "./chain-loop";
@@ -98,9 +99,14 @@ const indexer = createIndexer({
   sleep,
 });
 
+// Alchemy only (rpc-guard.ts): a Register source whose RPC URL is not its
+// network's Alchemy endpoint is not created; loop() logs one rpc_* line per
+// refused variable (host only) and the other sources run.
+const rpcGate = createRpcGate();
+
 // Solana: its own loop, with web3.js's internal retry turned off; a 429 goes
 // through the same withBackoff as the EVM (rate-limit.ts).
-const solanaIndexer = config.solana.enabled
+const solanaIndexer = config.solana.enabled && rpcGate.allows("solana-devnet", config.solana.rpcUrl, SOURCE_SOLANA)
   ? createSolanaIndexer({
       rpc: new Connection(config.solana.rpcUrl, {
         commitment: "finalized",
@@ -116,7 +122,7 @@ const solanaIndexer = config.solana.enabled
   : null;
 
 // Niara-PMEs on Solana: another program, same Solana RPC, its own loop and checkpoint.
-const pmesSolanaIndexer = config.pmesSolana.enabled
+const pmesSolanaIndexer = config.pmesSolana.enabled && rpcGate.allows("solana-devnet", config.solana.rpcUrl, SOURCE_PMES_SOLANA)
   ? createPmesSolanaIndexer({
       rpc: new Connection(config.solana.rpcUrl, {
         commitment: "finalized",
@@ -135,7 +141,7 @@ const pmesSolanaIndexer = config.pmesSolana.enabled
 // Testnet, Tempo Testnet): the same RegistroAssinaturas, each with its own
 // checkpoint, on its network's shared RPC and chain loop.
 const extraEvmIndexers = config.extraEvmNetworks
-  .filter((n) => n.enabled)
+  .filter((n) => n.enabled && rpcGate.allows(n.network, n.rpcUrl, n.source))
   .map((n) => {
     return {
       cfg: n,
@@ -161,7 +167,7 @@ const extraEvmIndexers = config.extraEvmNetworks
 // v2 sources: one loop per EVM network with v2 contracts configured, plus the
 // Solana v2 source. Each has its own checkpoint and never blocks the others.
 const v2EvmIndexers = config.v2.evm
-  .filter((n) => n.enabled)
+  .filter((n) => n.enabled && rpcGate.allows(n.network, n.rpcUrl, n.source))
   .map((n) => {
     return {
       cfg: n,
@@ -187,7 +193,7 @@ const v2EvmIndexers = config.v2.evm
     };
   });
 
-const solanaV2Indexer = config.v2.solana.enabled
+const solanaV2Indexer = config.v2.solana.enabled && rpcGate.allows("solana-devnet", config.solana.rpcUrl, SOURCE_SOLANA_V2)
   ? createSolanaV2Indexer({
       rpc: new Connection(config.solana.rpcUrl, {
         commitment: "finalized",
@@ -316,13 +322,14 @@ async function startV2(): Promise<void> {
     } catch (error) {
       console.error("[indexer] Solana v2: did not start:", error);
     }
-  } else {
+  } else if (!config.v2.solana.enabled) {
     console.log("[indexer] Solana v2: disabled (SOLANA_V2_DESATIVADO=1)");
   }
 }
 
 async function loop(): Promise<void> {
   logRpcSources();
+  for (const line of rpcGate.lines()) console.error(line);
   // Today's shared count first, so a restart continues it before the first request.
   if (!config.dryRun) {
     await budgets.flush();
@@ -336,7 +343,7 @@ async function loop(): Promise<void> {
     console.log(
       `[indexer] Solana: program ${config.solana.programId} at ${redactRpcUrl(config.solana.rpcUrl)} — checkpoint (${SOURCE_SOLANA}) slot ${solanaIndexer.checkpoint}`,
     );
-  } else {
+  } else if (!config.solana.enabled) {
     console.log("[indexer] Solana: disabled (SOLANA_DESATIVADO=1)");
   }
 
@@ -380,7 +387,7 @@ async function loop(): Promise<void> {
       // E.g. migration 010 has not run yet. Does not bring the rest of the indexer down.
       console.error("[indexer] PMEs Solana: did not start — source off until the next deploy:", error);
     }
-  } else {
+  } else if (!config.pmesSolana.enabled) {
     console.log("[indexer] PMEs Solana: disabled (PMES_SOLANA_DESATIVADO=1)");
   }
 
