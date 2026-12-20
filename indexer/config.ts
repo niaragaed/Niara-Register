@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { chainProfile } from "./profiles";
 
 // Indexer configuration. The list of offerings NO LONGER comes from here: it
 // lives in the registro_ofertas table (see
@@ -21,8 +22,8 @@ export type { TrackedOffering } from "./offerings";
 
 /** Configuration of an additional EVM network, with per-network env overrides. */
 /**
- * Ranges read at once: <PREFIX>_GETLOGS_CONCURRENCY (HYPEREVM_GETLOGS_CONCURRENCY
- * defaults to 4), shared by the v1 and v2 sources of a network. 1 = one at a time.
+ * Ranges read at once: <PREFIX>_GETLOGS_CONCURRENCY, shared by the v1 and v2
+ * sources of a network. 1 (the default) = one at a time.
  */
 function getLogsConcurrency(prefix: string, fallback = 1): number {
   const n = Number(process.env[`${prefix}_GETLOGS_CONCURRENCY`] ?? fallback);
@@ -36,14 +37,13 @@ function extraEvmNetwork(base: {
   rpcUrl: string;
   address: string;
   deployBlock: number;
-  chunk: number;
-  confirmations: number;
   maxChunksPerCycle?: number;
   chunkIntervalMs?: number;
   /** Default for <PREFIX>_GETLOGS_CONCURRENCY. */
   getLogsConcurrency?: number;
 }) {
   const env = (name: string) => process.env[`${base.prefix}_${name}`];
+  const profile = chainProfile(base.network);
   return {
     network: base.network,
     source: `${base.network}-assinaturas`,
@@ -52,13 +52,14 @@ function extraEvmNetwork(base: {
     rpcUrl: base.rpcUrl,
     address: (env("REGISTRO_ASSINATURAS_ENDERECO") ?? base.address) as `0x${string}`,
     deployBlock: Number(env("START_BLOCK") ?? base.deployBlock),
-    chunk: Number(env("BLOCK_RANGE_CHUNK") ?? base.chunk),
+    chunk: Number(env("BLOCK_RANGE_CHUNK") ?? profile.maxBlockRange),
     minChunk: Number(env("MIN_BLOCK_RANGE_CHUNK") ?? process.env.MIN_BLOCK_RANGE_CHUNK ?? 1),
     concurrency: getLogsConcurrency(base.prefix, base.getLogsConcurrency),
     maxChunksPerCycle: Number(env("PEDACOS_POR_CICLO") ?? base.maxChunksPerCycle ?? 20),
     chunkIntervalMs: Number(env("INTERVALO_PEDACOS_MS") ?? base.chunkIntervalMs ?? 0),
-    confirmations: Number(env("CONFIRMACOES") ?? base.confirmations),
-    pollIntervalMs: Number(env("POLL_INTERVAL_MS") ?? 30_000),
+    confirmations: Number(env("CONFIRMACOES") ?? profile.confirmations),
+    pollIntervalMs: Number(env("POLL_INTERVAL_MS") ?? profile.pollIntervalMs),
+    idleMaxMs: profile.idleMaxMs,
   };
 }
 
@@ -81,8 +82,8 @@ function v2EvmNetwork(base: {
   registry: string;
   etr: string;
   deployBlock: number;
-  chunk: number;
-  confirmations: number;
+  /** Overrides the profile's range ceiling (Sepolia: BLOCK_RANGE_CHUNK, shared with the v1 batch). */
+  chunk?: number;
   maxChunksPerCycle?: number;
   chunkIntervalMs?: number;
   /** Default for <PREFIX>_GETLOGS_CONCURRENCY. */
@@ -92,6 +93,7 @@ function v2EvmNetwork(base: {
   v2RetiredAt?: number;
 }) {
   const env = (name: string) => process.env[`${base.prefix}_V2_${name}`];
+  const profile = chainProfile(base.network);
   return {
     network: base.network,
     source: `${base.network}-v2`,
@@ -110,13 +112,14 @@ function v2EvmNetwork(base: {
       : base.v2RetiredAt,
     etr: (env("ETR") ?? base.etr).toLowerCase(),
     deployBlock: Number(env("START_BLOCK") ?? base.deployBlock),
-    chunk: base.chunk,
+    chunk: base.chunk ?? profile.maxBlockRange,
     minChunk: Number(env("MIN_BLOCK_RANGE_CHUNK") ?? process.env.MIN_BLOCK_RANGE_CHUNK ?? 1),
     concurrency: getLogsConcurrency(base.prefix, base.getLogsConcurrency),
     maxChunksPerCycle: base.maxChunksPerCycle ?? 20,
     chunkIntervalMs: base.chunkIntervalMs ?? 0,
-    confirmations: base.confirmations,
-    pollIntervalMs: Number(process.env.POLL_INTERVAL_MS ?? 30_000),
+    confirmations: profile.confirmations,
+    pollIntervalMs: Number(process.env.POLL_INTERVAL_MS ?? profile.pollIntervalMs),
+    idleMaxMs: profile.idleMaxMs,
   };
 }
 
@@ -141,12 +144,14 @@ export const config = {
   supabaseServiceRoleKey: required("SUPABASE_SERVICE_ROLE_KEY"),
   // Block to start the pmes source from when there is no saved checkpoint.
   startBlock: Number(process.env.START_BLOCK ?? 0),
-  // One eth_getLogs call per cycle in steady state (see index.ts); 30s is
-  // ~2.5 Sepolia blocks, still within a single chunk.
-  pollIntervalMs: Number(process.env.POLL_INTERVAL_MS ?? 30_000),
-  // eth_getLogs has a range limit on Alchemy's free plan (10 blocks): we
-  // process in chunks so we never exceed it.
-  blockRangeChunk: Number(process.env.BLOCK_RANGE_CHUNK ?? 500),
+  // One eth_getLogs call per cycle in steady state (see index.ts). Poll
+  // interval, idle backoff, range ceiling and confirmations come from the
+  // network profile (profiles.ts); POLL_INTERVAL_MS / BLOCK_RANGE_CHUNK override.
+  pollIntervalMs: Number(process.env.POLL_INTERVAL_MS ?? chainProfile("sepolia").pollIntervalMs),
+  idleMaxMs: chainProfile("sepolia").idleMaxMs,
+  blockRangeChunk: Number(process.env.BLOCK_RANGE_CHUNK ?? chainProfile("sepolia").maxBlockRange),
+  // Blocks kept behind latest. Before the profiles the v1 batch read up to latest.
+  confirmations: chainProfile("sepolia").confirmations,
   // Backlog work (the orchestrator scan, backfill of new offerings): at most
   // CHUNKS_ATRASO_POR_CICLO calls per cycle, spaced by ATRASO_INTERVALO_MS.
   // The normal batch runs first, every cycle, and does not depend on this.
@@ -185,7 +190,8 @@ export const config = {
     // Slot of the program deploy on devnet (solana program show): the starting
     // point when there is no saved checkpoint.
     startSlot: Number(process.env.SOLANA_START_SLOT ?? 509235000),
-    pollIntervalMs: Number(process.env.SOLANA_POLL_INTERVAL_MS ?? 30_000),
+    pollIntervalMs: Number(process.env.SOLANA_POLL_INTERVAL_MS ?? chainProfile("solana-devnet").pollIntervalMs),
+    idleMaxMs: chainProfile("solana-devnet").idleMaxMs,
   },
 
   // Niara-PMEs on Solana devnet: the niara-pmes-solana program. Same ledger as
@@ -199,7 +205,8 @@ export const config = {
     // history (there are few transactions): getSignaturesForAddress pages from
     // newest to oldest until it runs out.
     startSlot: Number(process.env.PMES_SOLANA_START_SLOT ?? 0),
-    pollIntervalMs: Number(process.env.PMES_SOLANA_POLL_INTERVAL_MS ?? 30_000),
+    pollIntervalMs: Number(process.env.PMES_SOLANA_POLL_INTERVAL_MS ?? chainProfile("solana-devnet").pollIntervalMs),
+    idleMaxMs: chainProfile("solana-devnet").idleMaxMs,
   },
 
   // Additional EVM networks with the same RegistroAssinaturas, each in its own
@@ -217,9 +224,6 @@ export const config = {
       // (block 47915732 = 0x2db22d4). Same address as Sepolia: same wallet, same nonce.
       address: "0x5627857ee73f37d6da96530ed08c07339dd9d93a",
       deployBlock: 47915732,
-      // Base's public RPC limits eth_getLogs to 200 blocks per call.
-      chunk: 200,
-      confirmations: 5,
     }),
     extraEvmNetwork({
       network: "robinhood-testnet",
@@ -232,10 +236,6 @@ export const config = {
       address: "0x5627857ee73f37d6da96530ed08c07339dd9d93a",
       // block 131998737 = 0x7de2411; same address as the other networks (same wallet, nonce 0).
       deployBlock: 131998737,
-      // Arbitrum chain: ~250 ms blocks, so bigger chunks (the public RPC
-      // accepted 5000 blocks per eth_getLogs in testing) and a 20-block margin.
-      chunk: 2000,
-      confirmations: 20,
     }),
     extraEvmNetwork({
       network: "hyperevm-testnet",
@@ -247,17 +247,12 @@ export const config = {
       address: "0x5627857ee73f37d6da96530ed08c07339dd9d93a",
       // block 66500325 = 0x3f6b6e5; same address as the other networks (same wallet, nonce 0).
       deployBlock: 66500325,
-      // The official RPC limits eth_getLogs to 50 blocks, has a tight per-IP
-      // rate limit, and scans uncached blocks at ~2 blocks/s: on 2026-11-27,
-      // 5 blocks took ~2.6 s, 10 blocks ~4.7 s, and 15–50 blocks hit its 5 s
-      // limit (-32000 execution aborted). Chunks of 10 (halved on a timeout),
-      // up to 30 per cycle, 1 s between them.
-      chunk: 10,
-      confirmations: 2,
-      maxChunksPerCycle: 30,
-      chunkIntervalMs: 1000,
-      // Parallel ranges: one 10-block range takes ~4.7 s and the chain makes ~1 block/s.
-      getLogsConcurrency: 4,
+      // Range, confirmations and poll interval come from the network profile
+      // (profiles.ts). The 10-block ranges, 4 parallel requests and 1 s pauses
+      // used here before were for the public HyperEVM RPC (50-block cap, 5 s
+      // timeout); on Alchemy they made HyperEVM cost ~1.26M CU/day
+      // (docs/alchemy-usage.md). HYPEREVM_BLOCK_RANGE_CHUNK,
+      // HYPEREVM_GETLOGS_CONCURRENCY and HYPEREVM_INTERVALO_PEDACOS_MS still override.
     }),
     extraEvmNetwork({
       network: "tempo-testnet",
@@ -269,10 +264,7 @@ export const config = {
       address: "0x5627857ee73f37d6da96530ed08c07339dd9d93a",
       // block 38942339 = 0x2523683; same address as the other networks (same wallet, nonce 0).
       deployBlock: 38942339,
-      // ~0.5 s blocks with deterministic finality (Simplex BFT); the public RPC
-      // accepted 10,000 blocks per eth_getLogs in testing.
-      chunk: 5000,
-      confirmations: 2,
+      // ~0.5 s blocks with deterministic finality (Simplex BFT).
     }),
   ],
 
@@ -290,9 +282,8 @@ export const config = {
         deployBlock: 11966993,
         registryV3: "0x9fCc83555547384178Ab64a00ce579A469bd5650",
         v2RetiredAt: 1793128524,
-        // Same chunk as the v1 Sepolia batch (BLOCK_RANGE_CHUNK), which already fits the Alchemy plan in use.
-        chunk: Number(process.env.BLOCK_RANGE_CHUNK ?? 500),
-        confirmations: 5,
+        // Same range as the v1 Sepolia batch: BLOCK_RANGE_CHUNK, else the profile.
+        chunk: process.env.BLOCK_RANGE_CHUNK ? Number(process.env.BLOCK_RANGE_CHUNK) : undefined,
       }),
       v2EvmNetwork({
         network: "base-sepolia",
@@ -303,8 +294,6 @@ export const config = {
         prefix: "BASE",
         chainId: 84532,
         rpcUrl: process.env.BASE_SEPOLIA_RPC_URL ?? "https://sepolia.base.org",
-        chunk: 200,
-        confirmations: 5,
       }),
       v2EvmNetwork({
         network: "robinhood-testnet",
@@ -315,8 +304,6 @@ export const config = {
         prefix: "ROBINHOOD",
         chainId: 46630,
         rpcUrl: process.env.ROBINHOOD_RPC_URL ?? "https://rpc.testnet.chain.robinhood.com",
-        chunk: 2000,
-        confirmations: 20,
       }),
       v2EvmNetwork({
         network: "hyperevm-testnet",
@@ -327,12 +314,7 @@ export const config = {
         prefix: "HYPEREVM",
         chainId: 998,
         rpcUrl: process.env.HYPEREVM_RPC_URL ?? "https://rpc.hyperliquid-testnet.xyz/evm",
-        // Same RPC as v1: 10 blocks per eth_getLogs (see hyperevm-testnet above).
-        chunk: 10,
-        confirmations: 2,
-        maxChunksPerCycle: 30,
-        chunkIntervalMs: 1000,
-        getLogsConcurrency: 4,
+        // Profile values, as for hyperevm-testnet above.
       }),
       v2EvmNetwork({
         network: "tempo-testnet",
@@ -343,15 +325,14 @@ export const config = {
         prefix: "TEMPO",
         chainId: 42431,
         rpcUrl: process.env.TEMPO_RPC_URL ?? "https://rpc.moderato.tempo.xyz",
-        chunk: 5000,
-        confirmations: 2,
       }),
     ],
     solana: {
       enabled: process.env.SOLANA_V2_DESATIVADO !== "1",
       // Slot of the devnet upgrade that added register_v2 (2026-10-23); earlier slots only have v1.
       startSlot: Number(process.env.SOLANA_V2_START_SLOT ?? 514107228),
-      pollIntervalMs: Number(process.env.SOLANA_POLL_INTERVAL_MS ?? 30_000),
+      pollIntervalMs: Number(process.env.SOLANA_POLL_INTERVAL_MS ?? chainProfile("solana-devnet").pollIntervalMs),
+      idleMaxMs: chainProfile("solana-devnet").idleMaxMs,
     },
   },
 

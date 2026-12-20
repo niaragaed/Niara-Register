@@ -165,3 +165,36 @@ dashboard figures are the Dec 3–19 steady state unless noted.
    Register app (48.04M) leaves 40k CU for the other app, so the 18k is most likely the Wallet's.
 4. **Sepolia v1 reads up to `latest`** (`indexer.ts:375-386`, no confirmations), while
    `sepolia-v2` keeps 5. A Sepolia reorg could leave a v1 row for a block that no longer exists.
+
+## B. Network profiles (after)
+
+`NETWORK_PROFILE` (default `testnet`) selects one set of values per chain family (`profiles.ts`),
+used by every Register and Exchange loop on that chain:
+
+- `pollIntervalMs`: the base interval, used right after events are found.
+- `idleMaxMs`: each tick with no events doubles the interval, up to this.
+- `maxBlockRange`: the `eth_getLogs` range ceiling. The adaptive controller still halves it on a
+  refusal and adopts a limit the provider states (`chunking.ts`).
+- `confirmations`: blocks kept behind the head. The Sepolia v1 batch now uses it too; it read up
+  to `latest` before.
+
+A tick that ends behind the head runs the next one at once (catch-up). A tick that found events
+resets the interval to the base. An error keeps the current interval, so a failing RPC is never
+hammered.
+
+| Family (testnet chain) | poll | idle backoff | `eth_getLogs` range | confirmations |
+|---|---|---|---|---|
+| ethereum (Sepolia) | 30 s | 30 → 60 → 120 → 240 → 300 s | 10,000 | 5 (1 min) |
+| base (Base Sepolia) | 30 s | same | 10,000 | 5 (10 s) |
+| robinhood (Robinhood testnet) | 30 s | same | 10,000 | 20 (5 s) |
+| hyperevm (HyperEVM testnet) | 30 s | same | 10,000 (was 10) | 2 |
+| tempo (Tempo testnet) | 30 s | same | 10,000 | 2 |
+| solana (devnet) | 30 s | same | — | commitment `finalized` |
+
+Why 10,000: the eth_getLogs page (<https://www.alchemy.com/docs/reference/eth-getlogs>) gives Pay
+As You Go 10,000 blocks for "All Other Chains" (the testnets) and "unlimited" for Ethereum, Base,
+Robinhood, HyperEVM and Tempo mainnets. The dashboard banner announces a 10K cap on some networks
+from February 1. 10,000 fits both, and a refusal is still handled. The 5 min idle ceiling comes from
+the F1 projection: it keeps the whole Register under 0.3M CU/day even with every chain on Alchemy.
+
+The `mainnet` profile (values in F1) is defined but not enabled anywhere.

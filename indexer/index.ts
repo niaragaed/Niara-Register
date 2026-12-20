@@ -16,6 +16,7 @@ import { startExchangeIndexer } from "./exchange";
 import { startApiServer } from "./exchange-api";
 import { createHeadReader } from "./exchange-head";
 import { logRpcSources, redactRpcUrl } from "./rpc-sources";
+import { createAdaptivePoll, describeProfiles } from "./profiles";
 
 // Entry point: wires the core (indexer.ts) to the real dependencies (Alchemy
 // RPC, Supabase, the real clock) and runs the loop.
@@ -151,33 +152,48 @@ const solanaV2Indexer = config.v2.solana.enabled
     })
   : null;
 
-async function v2EvmLoop({ cfg, idx }: (typeof v2EvmIndexers)[number]): Promise<void> {
+/**
+ * Runs `cycle` forever on the network profile's adaptive schedule: at once
+ * while behind, the base interval after events, doubling up to idleMaxMs while
+ * idle. A cycle error is logged and never brings the process down.
+ */
+async function pollLoop(
+  label: string,
+  schedule: { pollIntervalMs: number; idleMaxMs: number },
+  cycle: () => Promise<{ found: number; upToDate: boolean }>,
+): Promise<void> {
+  const poll = createAdaptivePoll(schedule);
   for (;;) {
-    let upToDate = true;
+    let result = { found: 0, upToDate: true, failed: false };
     try {
-      const r = await idx.cycle();
-      upToDate = r.upToDate;
-      if (r.saved > 0) console.log(`[indexer] ${cfg.network}-v2: ${r.saved} row(s) saved — checkpoint block ${idx.checkpoint}`);
+      result = { ...(await cycle()), failed: false };
     } catch (error) {
-      console.error(`[indexer] ${cfg.network}-v2: cycle error, retrying in the next one:`, error);
+      result.failed = true;
+      console.error(`[indexer] ${label}: cycle error, retrying in the next one:`, error);
     }
-    if (upToDate) await sleep(cfg.pollIntervalMs);
+    const wait = poll.next(result);
+    if (wait > 0) await sleep(wait);
   }
 }
 
+function v2EvmLoop({ cfg, idx }: (typeof v2EvmIndexers)[number]): Promise<void> {
+  return pollLoop(`${cfg.network}-v2`, cfg, async () => {
+    const r = await idx.cycle();
+    if (r.saved > 0) console.log(`[indexer] ${cfg.network}-v2: ${r.saved} row(s) saved — checkpoint block ${idx.checkpoint}`);
+    return { found: r.saved, upToDate: r.upToDate };
+  });
+}
+
 async function solanaV2Loop(): Promise<void> {
-  if (!solanaV2Indexer) return;
-  for (;;) {
-    try {
-      const { transactions, saved } = await solanaV2Indexer.cycle();
-      if (transactions > 0) {
-        console.log(`[indexer] solana-v2: ${transactions} new transaction(s), ${saved} row(s) saved — checkpoint slot ${solanaV2Indexer.checkpoint}`);
-      }
-    } catch (error) {
-      console.error("[indexer] solana-v2: cycle error, retrying in the next one:", error);
+  const idx = solanaV2Indexer;
+  if (!idx) return;
+  return pollLoop("solana-v2", config.v2.solana, async () => {
+    const { transactions, saved } = await idx.cycle();
+    if (transactions > 0) {
+      console.log(`[indexer] solana-v2: ${transactions} new transaction(s), ${saved} row(s) saved — checkpoint slot ${idx.checkpoint}`);
     }
-    await sleep(config.v2.solana.pollIntervalMs);
-  }
+    return { found: transactions, upToDate: true };
+  });
 }
 
 /** Starts the v2 sources. A missing migration 011 only turns them off. */
@@ -218,21 +234,15 @@ async function startV2(): Promise<void> {
 }
 
 /** Same contract as solanaLoop: never brings the process down or blocks the other networks. */
-async function extraEvmLoop({ cfg, idx }: (typeof extraEvmIndexers)[number]): Promise<void> {
-  for (;;) {
-    let upToDate = true;
-    try {
-      const r = await idx.cycle();
-      upToDate = r.upToDate;
-      if (r.saved > 0) {
-        console.log(`[indexer] ${cfg.network}: ${r.saved} document(s) saved — checkpoint block ${idx.checkpoint}`);
-      }
-    } catch (error) {
-      console.error(`[indexer] ${cfg.network}: cycle error, retrying in the next one:`, error);
+function extraEvmLoop({ cfg, idx }: (typeof extraEvmIndexers)[number]): Promise<void> {
+  // Behind (e.g. the first scan since the deploy): pollLoop carries on without waiting.
+  return pollLoop(cfg.network, cfg, async () => {
+    const r = await idx.cycle();
+    if (r.saved > 0) {
+      console.log(`[indexer] ${cfg.network}: ${r.saved} document(s) saved — checkpoint block ${idx.checkpoint}`);
     }
-    // Behind (e.g. the first scan since the deploy): carry on without waiting.
-    if (upToDate) await sleep(cfg.pollIntervalMs);
-  }
+    return { found: r.saved, upToDate: r.upToDate };
+  });
 }
 
 /**
@@ -241,42 +251,33 @@ async function extraEvmLoop({ cfg, idx }: (typeof extraEvmIndexers)[number]): Pr
  * in parallel.
  */
 async function solanaLoop(): Promise<void> {
-  if (!solanaIndexer) return;
-  for (;;) {
-    try {
-      const { transactions, saved } = await solanaIndexer.cycle();
-      if (transactions > 0) {
-        console.log(
-          `[indexer] solana: ${transactions} new transaction(s), ${saved} document(s) saved — checkpoint slot ${solanaIndexer.checkpoint}`,
-        );
-      }
-    } catch (error) {
-      console.error("[indexer] solana: cycle error, retrying in the next one:", error);
+  const idx = solanaIndexer;
+  if (!idx) return;
+  return pollLoop("solana", config.solana, async () => {
+    const { transactions, saved } = await idx.cycle();
+    if (transactions > 0) {
+      console.log(`[indexer] solana: ${transactions} new transaction(s), ${saved} document(s) saved — checkpoint slot ${idx.checkpoint}`);
     }
-    await sleep(config.solana.pollIntervalMs);
-  }
+    return { found: transactions, upToDate: true };
+  });
 }
 
 /** Same contract as solanaLoop: never brings the process down or blocks the other loops. */
 async function pmesSolanaLoop(): Promise<void> {
-  if (!pmesSolanaIndexer) return;
-  for (;;) {
-    try {
-      const { transactions, saved } = await pmesSolanaIndexer.cycle();
-      if (transactions > 0) {
-        console.log(
-          `[indexer] pmes-solana: ${transactions} new transaction(s), ${saved} event(s) saved — checkpoint slot ${pmesSolanaIndexer.checkpoint}`,
-        );
-      }
-    } catch (error) {
-      console.error("[indexer] pmes-solana: cycle error, retrying in the next one:", error);
+  const idx = pmesSolanaIndexer;
+  if (!idx) return;
+  return pollLoop("pmes-solana", config.pmesSolana, async () => {
+    const { transactions, saved } = await idx.cycle();
+    if (transactions > 0) {
+      console.log(`[indexer] pmes-solana: ${transactions} new transaction(s), ${saved} event(s) saved — checkpoint slot ${idx.checkpoint}`);
     }
-    await sleep(config.pmesSolana.pollIntervalMs);
-  }
+    return { found: transactions, upToDate: true };
+  });
 }
 
 async function loop(): Promise<void> {
   logRpcSources();
+  for (const line of describeProfiles()) console.log(`[indexer] ${line}`);
   await indexer.start();
   if (solanaIndexer) {
     await solanaIndexer.start();
@@ -342,21 +343,23 @@ async function loop(): Promise<void> {
   console.log(`[indexer] OfertaOrquestrador at ${config.orchestratorAddress}`);
   console.log(`[indexer] RegistroAssinaturas at ${config.signatureRegistryAddress}`);
   console.log(
-    `[indexer] chunk of ${config.blockRangeChunk} blocks; backlog: up to ${config.backlogChunksPerCycle} calls per cycle, every ${config.backlogIntervalMs} ms; polling every ${config.pollIntervalMs / 1000}s`,
+    `[indexer] chunk of ${config.blockRangeChunk} blocks, ${config.confirmations} confirmations; backlog: up to ${config.backlogChunksPerCycle} calls per cycle, every ${config.backlogIntervalMs} ms; polling every ${config.pollIntervalMs / 1000}s, idle backoff up to ${config.idleMaxMs / 1000}s`,
   );
 
+  const poll = createAdaptivePoll(config);
   while (true) {
-    const { upToDate, failed } = await indexer.cycle();
+    const { upToDate, failed, found } = await indexer.cycle();
 
     if (config.dryRun && upToDate) {
       await dryRunReport();
       process.exit(0);
     }
 
-    // Up to date (or with an error): wait the normal interval. Catching up:
-    // go straight to the next cycle; backlog calls are already spaced by
-    // ATRASO_INTERVALO_MS, and the normal batch runs at the start of every cycle.
-    if (upToDate || failed) await sleep(config.pollIntervalMs);
+    // Catching up: straight to the next cycle (backlog calls are already
+    // spaced by ATRASO_INTERVALO_MS). Up to date: the adaptive interval. Error:
+    // the current interval.
+    const wait = poll.next({ found, upToDate, failed });
+    if (wait > 0) await sleep(wait);
   }
 }
 

@@ -1,3 +1,4 @@
+import { chainProfile } from "./profiles";
 /**
  * Niara Exchange settlement sources: one per network, configured only from
  * environment variables. No contract address or RPC URL is hard-coded here:
@@ -66,6 +67,8 @@ export type EvmExchangeConfig = {
   progressEveryChunks: number;
   rangeIntervalMs: number;
   pollIntervalMs: number;
+  /** Ceiling of the idle backoff (network profile). */
+  idleMaxMs: number;
 };
 
 export type SolanaExchangeConfig = {
@@ -79,6 +82,8 @@ export type SolanaExchangeConfig = {
   /** Slot of the program deploy: the cursor when there is none. */
   startSlot: number;
   pollIntervalMs: number;
+  /** Ceiling of the idle backoff (network profile). */
+  idleMaxMs: number;
 };
 
 export type ExchangeSourceConfig = EvmExchangeConfig | SolanaExchangeConfig;
@@ -109,7 +114,6 @@ function evmNetwork(
     /** HyperEVM: off until the contracts are deployed there. */
     defaultEnabled: boolean;
     confirmations: number;
-    maxBlockRange: number;
     maxRangesPerCycle?: number;
     rangeIntervalMs?: number;
   },
@@ -128,6 +132,8 @@ function evmNetwork(
   if (!startRaw || !/^\d+$/.test(startRaw)) missing.push(`${p}_START_BLOCK`);
 
   const finality = env[`${p}_FINALITY`] === "depth" ? "depth" : "finalized";
+  // Poll interval, idle backoff and range ceiling: the network profile (profiles.ts).
+  const profile = chainProfile(base.network, env);
 
   return {
     kind: "evm",
@@ -142,13 +148,14 @@ function evmNetwork(
     startBlock: startRaw && /^\d+$/.test(startRaw) ? Number(startRaw) : 0,
     finality,
     confirmations: num(env, `${p}_CONFIRMATIONS`, base.confirmations),
-    maxBlockRange: Math.max(1, num(env, `${p}_MAX_BLOCK_RANGE`, base.maxBlockRange)),
+    maxBlockRange: Math.max(1, num(env, `${p}_MAX_BLOCK_RANGE`, profile.maxBlockRange)),
     minBlockRange: Math.max(1, num(env, `${p}_MIN_BLOCK_RANGE`, 1)),
     cycleBudgetMs: Math.max(1000, num(env, `${p}_CYCLE_BUDGET_MS`, num(env, "EXCHANGE_CYCLE_BUDGET_MS", 45_000))),
     maxRangesPerCycle: Math.max(1, num(env, `${p}_RANGES_PER_CYCLE`, base.maxRangesPerCycle ?? Number.MAX_SAFE_INTEGER)),
     progressEveryChunks: Math.floor(num(env, `${p}_PROGRESS_EVERY_CHUNKS`, num(env, "EXCHANGE_PROGRESS_EVERY_CHUNKS", 50))),
     rangeIntervalMs: num(env, `${p}_RANGE_INTERVAL_MS`, base.rangeIntervalMs ?? 0),
-    pollIntervalMs: num(env, `${p}_POLL_INTERVAL_MS`, num(env, "EXCHANGE_POLL_INTERVAL_MS", 30_000)),
+    pollIntervalMs: num(env, `${p}_POLL_INTERVAL_MS`, num(env, "EXCHANGE_POLL_INTERVAL_MS", profile.pollIntervalMs)),
+    idleMaxMs: profile.idleMaxMs,
   };
 }
 
@@ -170,28 +177,26 @@ export function loadExchangeConfig(env: Env = process.env) {
     rpcUrl: solanaRpc,
     programId,
     startSlot: startSlotRaw && /^\d+$/.test(startSlotRaw) ? Number(startSlotRaw) : 0,
-    pollIntervalMs: num(env, "EXCHANGE_SOLANA_POLL_INTERVAL_MS", num(env, "EXCHANGE_POLL_INTERVAL_MS", 30_000)),
+    pollIntervalMs: num(env, "EXCHANGE_SOLANA_POLL_INTERVAL_MS", num(env, "EXCHANGE_POLL_INTERVAL_MS", chainProfile("solana-devnet", env).pollIntervalMs)),
+    idleMaxMs: chainProfile("solana-devnet", env).idleMaxMs,
   };
 
   const sources: ExchangeSourceConfig[] = [
     solana,
     // Base Sepolia: OP Stack, `finalized` tag supported.
-    evmNetwork(env, { network: "base-sepolia", prefix: "BASE_SEPOLIA", chainId: 84532, defaultEnabled: true, confirmations: 10, maxBlockRange: 10000 }),
+    evmNetwork(env, { network: "base-sepolia", prefix: "BASE_SEPOLIA", chainId: 84532, defaultEnabled: true, confirmations: 10 }),
     // Robinhood Chain testnet: Arbitrum Orbit (~250 ms blocks), `finalized` tag supported.
-    evmNetwork(env, { network: "robinhood-testnet", prefix: "ROBINHOOD", chainId: 46630, defaultEnabled: true, confirmations: 40, maxBlockRange: 20000 }),
+    evmNetwork(env, { network: "robinhood-testnet", prefix: "ROBINHOOD", chainId: 46630, defaultEnabled: true, confirmations: 40 }),
     // Tempo testnet (Moderato): deterministic finality, `finalized` tag supported.
-    evmNetwork(env, { network: "tempo-testnet", prefix: "TEMPO", chainId: 42431, defaultEnabled: true, confirmations: 2, maxBlockRange: 10000 }),
+    evmNetwork(env, { network: "tempo-testnet", prefix: "TEMPO", chainId: 42431, defaultEnabled: true, confirmations: 2 }),
     // HyperEVM testnet: in the list, OFF until NiaraSettlement is deployed there
-    // (niara-contracts has only a dry run for chain 998). The official RPC caps
-    // eth_getLogs at 50 blocks and rate-limits per IP.
+    // (niara-contracts has only a dry run for chain 998).
     evmNetwork(env, {
       network: "hyperevm-testnet",
       prefix: "HYPEREVM",
       chainId: 998,
       defaultEnabled: false,
       confirmations: 2,
-      maxBlockRange: 50,
-      rangeIntervalMs: 1000,
     }),
   ];
 

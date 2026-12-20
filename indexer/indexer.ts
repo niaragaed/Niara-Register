@@ -73,6 +73,8 @@ export type IndexerConfig = {
   startBlockOrchestrator: number;
   orchestratorAddress: string;
   signatureRegistryAddress: string;
+  /** Blocks kept behind latest (the network profile's value; default 0). */
+  confirmations?: number;
 };
 
 export type CycleResult = {
@@ -82,6 +84,8 @@ export type CycleResult = {
   failed: boolean;
   /** The normal batch specifically ended in error (only after exhausting the backoff). */
   normalBatchFailed: boolean;
+  /** Events written in this cycle (drives the adaptive poll interval). */
+  found: number;
 };
 
 const offeringInterface = new ethers.Interface(OFERTA_CAPTACAO_ABI);
@@ -121,6 +125,8 @@ export function createIndexer(deps: {
   // extended when the orchestrator creates a new offering.
   const offerings = new Map<string, TrackedOffering>();
   const checkpoints: Record<Source, number> = { pmes: 0, assinaturas: 0, orquestrador: 0 };
+  /** Events written since the start of the current cycle. */
+  let found = 0;
 
   const leader = () => Math.max(...SOURCES.map((s) => checkpoints[s]));
 
@@ -225,6 +231,7 @@ export function createIndexer(deps: {
       confirmado: true, // we only get here with the log already mined (getLogs, not pending)
       dados: data,
     });
+    found++;
 
     console.log(`[indexer] ${eventType} — ${offering.label} — block ${log.blockNumber} — ${log.transactionHash}`);
   }
@@ -253,6 +260,7 @@ export function createIndexer(deps: {
       assinado_em: await blockTimestamp(log.blockNumber, cache),
       status: "assinado_onchain",
     });
+    found++;
 
     console.log(
       `[indexer] Document recorded — "${parsed.args.nomeDocumento}" (${parsed.args.tipoDocumento}) — signer ${shortAddress(parsed.args.assinante as string)} — block ${log.blockNumber} — ${log.transactionHash}`,
@@ -331,6 +339,7 @@ export function createIndexer(deps: {
       confirmado: true,
       dados: data,
     });
+    found++;
 
     console.log(`[indexer] Offering created — ${offering.label} — block ${log.blockNumber} — ${log.transactionHash}`);
   }
@@ -491,10 +500,12 @@ export function createIndexer(deps: {
   async function cycle(): Promise<CycleResult> {
     let failed = false;
     let normalBatchFailed = false;
+    found = 0;
 
-    // 1. Normal batch: new events from every up-to-date source, every cycle.
+    // 1. Normal batch: new events from every up-to-date source, every cycle,
+    //    up to latest − confirmations.
     try {
-      const currentBlock = await net(() => rpc.getBlockNumber(), "getBlockNumber");
+      const currentBlock = (await net(() => rpc.getBlockNumber(), "getBlockNumber")) - (cfg.confirmations ?? 0);
       await normalBatch(currentBlock);
     } catch (error) {
       failed = true;
@@ -513,7 +524,7 @@ export function createIndexer(deps: {
       }
     }
 
-    return { upToDate: upToDate(), failed, normalBatchFailed };
+    return { upToDate: upToDate(), failed, normalBatchFailed, found };
   }
 
   async function start(): Promise<void> {

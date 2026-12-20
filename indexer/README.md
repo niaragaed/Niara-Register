@@ -27,22 +27,37 @@ A source that is behind (the orchestrator's initial scan, or a backfill) is caug
 
 Rate limits (HTTP 429 / "compute units per second"): ethers' silent retry is turned off. Every RPC call goes through `rate-limit.ts`, which waits 1 s, 2 s, 4 s… (capped at 30 s, up to 6 attempts) and logs one line per wait. Once the attempts run out, only that part of the cycle is aborted.
 
+## Network profiles (`profiles.ts`)
+
+`NETWORK_PROFILE` (`testnet`, the default, or `mainnet`) sets, per chain family, the poll interval, the idle backoff, the `eth_getLogs` range ceiling and the confirmations of every Register and Exchange loop on that chain. Schedule: a tick that ends behind the head runs the next one at once; a tick that found events resets the interval to the base; each tick with no events doubles it, up to the idle ceiling; an error keeps the current interval.
+
+| Profile | Family | Poll | Idle backoff up to | Range | Confirmations |
+|---|---|---|---|---|---|
+| `testnet` | ethereum, base, robinhood, hyperevm, tempo | 30 s | 5 min | 10,000 | 5, 5, 20, 2, 2 |
+| `testnet` | solana | 30 s | 5 min | — | commitment `finalized` |
+| `mainnet` (not enabled anywhere) | ethereum | 12 s | 24 s | 10,000 | 3 |
+| `mainnet` | base, robinhood, hyperevm, tempo, solana | 4 s | 8 s | 10,000 | 10, 40, 2, 2, `finalized` |
+
+Cost projection and the reasoning behind the values: [`docs/alchemy-usage.md`](docs/alchemy-usage.md). Overrides, highest first: a source's own existing variable (`POLL_INTERVAL_MS`, `BLOCK_RANGE_CHUNK`, `<PREFIX>_POLL_INTERVAL_MS`, `<PREFIX>_BLOCK_RANGE_CHUNK`, `<PREFIX>_CONFIRMACOES`, `SOLANA_POLL_INTERVAL_MS`, `EXCHANGE_…_POLL_INTERVAL_MS`, `EXCHANGE_…_MAX_BLOCK_RANGE`), then `PROFILE_<FAMILY>_POLL_MS`, `PROFILE_<FAMILY>_IDLE_MAX_MS`, `PROFILE_<FAMILY>_MAX_BLOCK_RANGE`, `PROFILE_<FAMILY>_CONFIRMATIONS` (family in capitals: `ETHEREUM`, `BASE`, `ROBINHOOD`, `HYPEREVM`, `TEMPO`, `SOLANA`). Startup prints one `[indexer] profile …` line per network and one `profile override: …` line for every override that is set: **unset a stale one** (e.g. `HYPEREVM_BLOCK_RANGE_CHUNK=10`, `BLOCK_RANGE_CHUNK=10`) or it keeps the old cost.
+
 ## Additional EVM networks (`evm-signatures.ts`)
 
 The same `RegistroAssinaturas` (`0x5627…d93a`) on **Base Sepolia**, **Robinhood Chain Testnet** (chain ID 46630), **HyperEVM Testnet** (chain ID 998) and **Tempo Testnet** (chain ID 42431). Each network has its own provider (without ethers' silent retry), its own checkpoint (`<network>-assinaturas`) and its own loop, running in parallel with Sepolia and Solana. Each cycle goes from the checkpoint up to `head − confirmations`, in chunks, up to 20 chunks, saving the checkpoint after each chunk. The date comes from the event's own `timestamp` field.
 
 | Network | Default RPC | Chunk | Confirmations | Migration |
 |---|---|---|---|---|
-| `base-sepolia` | `https://sepolia.base.org` (limit of 200 blocks per `eth_getLogs`) | 200 | 5 | 006 |
-| `robinhood-testnet` | `https://rpc.testnet.chain.robinhood.com` | 2000 | 20 (~250 ms blocks) | 007 |
-| `hyperevm-testnet` | `https://rpc.hyperliquid-testnet.xyz/evm` (limit of 50 blocks per `eth_getLogs`, a per-IP rate limit, and ~2 blocks/s on uncached blocks: 10 blocks ≈ 4.7 s against its 5 s limit; 1 s between chunks) | 10 | 2 | 008 |
-| `tempo-testnet` | `https://rpc.moderato.tempo.xyz` (~0.5 s blocks, deterministic finality) | 5000 | 2 | 009 |
+| `base-sepolia` | `https://sepolia.base.org` | profile (10,000) | profile (5) | 006 |
+| `robinhood-testnet` | `https://rpc.testnet.chain.robinhood.com` | profile (10,000) | profile (20; ~250 ms blocks) | 007 |
+| `hyperevm-testnet` | `https://rpc.hyperliquid-testnet.xyz/evm` | profile (10,000) | profile (2) | 008 |
+| `tempo-testnet` | `https://rpc.moderato.tempo.xyz` (~0.5 s blocks, deterministic finality) | profile (10,000) | profile (2) | 009 |
+
+Chunk and confirmations come from the [network profile](#network-profiles-profilests). The public defaults above cap `eth_getLogs` lower (Base 200 blocks; HyperEVM 50 blocks with a 5 s timeout); the adaptive range finds that cap by itself. Alchemy is the RPC to use: `BASE_SEPOLIA_RPC_URL`, `ROBINHOOD_RPC_URL`, `HYPEREVM_RPC_URL`, `TEMPO_RPC_URL`.
 
 Run a network's migration **before** deploying the indexer with that network.
 
 **Provider refusals and timeouts.** `eth_getLogs` goes through `chunking.ts`: `BLOCK_RANGE_CHUNK` (per network) is the ceiling of an adaptive range. When the provider refuses a range (block-range cap, too many results, response size, HTTP 413) or times out (`-32000 execution aborted (timeout = 5s)`, HTTP 504, client abort), the range is halved and retried, with a wait after each timeout (`BACKOFF_BASE_MS`, doubling, capped by `BACKOFF_TETO_MS`), down to `MIN_BLOCK_RANGE_CHUNK` (default 1; per network `<PREFIX>_MIN_BLOCK_RANGE_CHUNK`, for the v2 source `<PREFIX>_V2_MIN_BLOCK_RANGE_CHUNK`); after 10 successes in a row it doubles again. After a timeout, the halved range is also a ceiling for the next 500 successful ranges, so the range does not grow straight back into the size that timed out (on the public HyperEVM RPC each timeout costs 5–7 s plus the wait). This also applies to the v2 sources (`hyperevm-testnet-v2` and the others). A 429 is not a range problem and keeps going through the rate-limit backoff.
 
-**Parallel ranges (HyperEVM).** The public HyperEVM RPC answers one 10-block `eth_getLogs` in ~4.7 s while the chain makes ~1 block/s, so one range at a time never catches up. `HYPEREVM_GETLOGS_CONCURRENCY` (default 4; `<PREFIX>_GETLOGS_CONCURRENCY` for any network, default 1 = one at a time) runs that many ranges at once for the v1 and v2 sources of the network (`parallel-scan.ts`). The checkpoint only moves over a contiguous prefix of completed ranges, one save per range; a failed range ends the prefix and is planned again. A 429 or a timeout halves the concurrency (and, for a timeout, the range), and it grows back by one after 3 clean rounds. Every cycle that has not reached the head logs `blocks/s, N blocks behind, ETA`. Measured on 2026-11-27: 4 at once with the 1 s pause between rounds ≈ 5.4 blocks/s; `INTERVALO_PEDACOS_MS=0` and 8 at once ≈ 12 blocks/s (watch for 429s: the RPC limits per IP).
+**Parallel ranges.** `<PREFIX>_GETLOGS_CONCURRENCY` (default 1 = one at a time, for every network) runs that many ranges at once for the v1 and v2 sources of a network (`parallel-scan.ts`). It was built for the public HyperEVM RPC, which answers one 10-block `eth_getLogs` in ~4.7 s while the chain makes ~1 block/s; on Alchemy, with 10,000-block ranges, one at a time is enough. The checkpoint only moves over a contiguous prefix of completed ranges, one save per range; a failed range ends the prefix and is planned again. A 429 or a timeout halves the concurrency (and, for a timeout, the range), and it grows back by one after 3 clean rounds. Every cycle that has not reached the head logs `blocks/s, N blocks behind, ETA`.
 
 Per-network variables, prefixed with `BASE_`, `ROBINHOOD_`, `HYPEREVM_` or `TEMPO_`: `REGISTRO_ASSINATURAS_ENDERECO`, `START_BLOCK`, `BLOCK_RANGE_CHUNK`, `MIN_BLOCK_RANGE_CHUNK`, `PEDACOS_POR_CICLO`, `INTERVALO_PEDACOS_MS`, `CONFIRMACOES`, `POLL_INTERVAL_MS`, `GETLOGS_CONCURRENCY`, `DESATIVADO=1`. RPC: `BASE_SEPOLIA_RPC_URL` / `ROBINHOOD_RPC_URL` / `HYPEREVM_RPC_URL` / `TEMPO_RPC_URL`.
 
@@ -63,7 +78,7 @@ Documents are idempotent per `(rede, hash_sha256)`, which requires `supabase/mig
 | `SOLANA_RPC_URL` | `https://api.devnet.solana.com` | The public RPC has a low rate limit; a free Helius or QuickNode endpoint works better. Shared by both Solana sources. |
 | `SOLANA_PROGRAM_ID` | `9RPHqLouFjoUbPdcmA1GyHMeDoWvjZMuCyYFPBWLmTcR` | Register program |
 | `SOLANA_START_SLOT` | `509235000` | Deploy slot; starting point when there is no checkpoint |
-| `SOLANA_POLL_INTERVAL_MS` | `30000` | |
+| `SOLANA_POLL_INTERVAL_MS` | profile (`30000`) | Base interval; idle backoff from the profile |
 | `SOLANA_DESATIVADO` | (unset) | `1` turns off only the document source |
 | `SOLANA_V2_START_SLOT` | `514107228` | Slot of the devnet upgrade that added `register_v2`; starting point of the v2 source when there is no checkpoint |
 | `SOLANA_V2_DESATIVADO` | (unset) | `1` turns off only the v2 source (records + transferable records) |
@@ -71,7 +86,7 @@ Documents are idempotent per `(rede, hash_sha256)`, which requires `supabase/mig
 | `<PREFIX>_V2_RETIRED_AT` | (unset) | Unix time of the v3 deploy block on that EVM network (same value as `V2_RETIRED_AT` in the site). v2 rows after it get `apos_aposentadoria_v2 = true` (possible mempool copies; not counted). |
 | `PMES_SOLANA_PROGRAM_ID` | `FKefGFhUmgXBM1xCtSFBWpoNnp3wuPJs6Yddpsp67J2y` | Niara SMEs program |
 | `PMES_SOLANA_START_SLOT` | `0` | With no checkpoint, reads the program's whole history (it has few transactions) |
-| `PMES_SOLANA_POLL_INTERVAL_MS` | `30000` | |
+| `PMES_SOLANA_POLL_INTERVAL_MS` | profile (`30000`) | |
 | `PMES_SOLANA_DESATIVADO` | (unset) | `1` turns off only the SMEs source |
 
 ## Exchange settlements (`exchange-*.ts`)
@@ -141,7 +156,7 @@ Run migration 016 in the Register's Supabase project (`niara-register-dev`) **be
 
 | Variable (prefix `EXCHANGE_{BASE_SEPOLIA, ROBINHOOD, TEMPO, HYPEREVM}_`) | Default | |
 |---|---|---|
-| `MAX_BLOCK_RANGE` | 10000 Base Sepolia, 20000 Robinhood, 10000 Tempo, 50 HyperEVM | Ceiling of the adaptive range |
+| `MAX_BLOCK_RANGE` | profile (10,000) | Ceiling of the adaptive range |
 | `MIN_BLOCK_RANGE` | `1` | Floor of the adaptive range |
 | `CYCLE_BUDGET_MS` (all networks: `EXCHANGE_CYCLE_BUDGET_MS`) | `45000` | Time after which a cycle stops starting new ranges (a range in flight finishes) |
 | `RANGES_PER_CYCLE` | none | Optional hard cap of ranges per cycle (was 20 / 30) |
@@ -150,7 +165,7 @@ Run migration 016 in the Register's Supabase project (`niara-register-dev`) **be
 
 Expected backfill time is bounded by the provider, not by this code: it is the remaining blocks ÷ (range ÷ the `eth_getLogs` round trip). On a public RPC answering an empty range in about 0.5 s, and with the provider accepting the ceiling, that is roughly: Base Sepolia 4.8 M blocks ≈ 4 min at 10,000 per call (≈ 20 min if the provider caps at 2,000; ≈ 3 h if it caps at 200); Robinhood 4.5 M ≈ 2 min at 20,000 (≈ 7.5 min at a 5,000 cap); Tempo 1.7 M ≈ 1.5 min at 10,000. These are estimates from the observed block counts, not measurements; the progress line gives the real figure per network.
 
-Optional: `<PREFIX>FINALITY` (`finalized`, the default, or `depth`), `<PREFIX>CONFIRMATIONS` (depth mode, and the fallback when an RPC rejects the `finalized` tag), `<PREFIX>MAX_BLOCK_RANGE`, `<PREFIX>MIN_BLOCK_RANGE`, `<PREFIX>CYCLE_BUDGET_MS`, `<PREFIX>PROGRESS_EVERY_CHUNKS`, `<PREFIX>RANGES_PER_CYCLE`, `<PREFIX>RANGE_INTERVAL_MS`, `<PREFIX>POLL_INTERVAL_MS`, `<PREFIX>DISABLED=1`; `EXCHANGE_SOLANA_POLL_INTERVAL_MS`, `EXCHANGE_SOLANA_DISABLED=1`; `EXCHANGE_POLL_INTERVAL_MS` (all networks, default 30 s); `EXCHANGE_INDEXER_DISABLED=1` (every settlement source off; the API keeps running); `EXCHANGE_LEASE_TTL_SECONDS` (default 90).
+Optional: `<PREFIX>FINALITY` (`finalized`, the default, or `depth`), `<PREFIX>CONFIRMATIONS` (depth mode, and the fallback when an RPC rejects the `finalized` tag), `<PREFIX>MAX_BLOCK_RANGE`, `<PREFIX>MIN_BLOCK_RANGE`, `<PREFIX>CYCLE_BUDGET_MS`, `<PREFIX>PROGRESS_EVERY_CHUNKS`, `<PREFIX>RANGES_PER_CYCLE`, `<PREFIX>RANGE_INTERVAL_MS`, `<PREFIX>POLL_INTERVAL_MS`, `<PREFIX>DISABLED=1`; `EXCHANGE_SOLANA_POLL_INTERVAL_MS`, `EXCHANGE_SOLANA_DISABLED=1`; `EXCHANGE_POLL_INTERVAL_MS` (all networks, default: the profile's base interval, with its idle backoff); `EXCHANGE_INDEXER_DISABLED=1` (every settlement source off; the API keeps running); `EXCHANGE_LEASE_TTL_SECONDS` (default 90).
 
 ## RPC variables
 
@@ -174,9 +189,9 @@ Each source reads exactly one variable for its RPC. At startup the indexer print
 
 ## Tests
 
-`npm test` runs `test/backlog.test.ts`, `test/solana.test.ts`, `test/evm-signatures.test.ts` and `test/pmes-solana.test.ts`.
+`npm test` runs every file in `test/` listed in `package.json`. **No test calls an RPC**: every chain is a mock.
 
-- **`solana.test.ts`** tests event decoding and attribution offline (an event forged by another program is ignored), then runs one cycle against the real devnet with an in-memory database. `SOLANA_TEST_NETWORK=0` skips the devnet part.
+- **`solana.test.ts`** tests event decoding and attribution offline (an event forged by another program is ignored), and, only with `SOLANA_TEST_NETWORK=1` and `SOLANA_RPC_URL` set, one cycle against devnet with an in-memory database.
 - **`evm-signatures.test.ts`** tests the additional EVM networks' loop with an in-memory RPC and database: chunks, the confirmation margin, the address filter and resuming after an error.
 - **`pmes-solana.test.ts`** tests the SMEs-on-Solana event decoding offline; set `PMES_SOLANA_TEST_RPC` to also run cycles against a real RPC.
 - **`backlog.test.ts`** uses a fake RPC, fake tokens and an in-memory database, so it touches neither the network nor Supabase. It simulates a long catch-up with intermittent 429s and a burst that exhausts the backoff, and checks that the normal batch keeps writing new events during catch-up and that, at the end, there are no gaps and no duplicates.
@@ -217,8 +232,8 @@ Environment variable names are kept as they were (some are in Portuguese, e.g. `
 
 | Variable | Default | |
 |---|---|---|
-| `POLL_INTERVAL_MS` | `30000` | Interval between cycles |
-| `BLOCK_RANGE_CHUNK` | `500` | Blocks per `eth_getLogs` (10 on Alchemy's free plan) |
+| `POLL_INTERVAL_MS` | profile (`30000`) | Base interval between cycles (idle backoff from the profile) |
+| `BLOCK_RANGE_CHUNK` | profile (`10000`) | Ceiling of blocks per `eth_getLogs` on Sepolia (v1 and v2) |
 | `CHUNKS_ATRASO_POR_CICLO` | `60` | Max calls per cycle for catch-up and backfill |
 | `ATRASO_INTERVALO_MS` | `300` | Pause between catch-up calls (~3/s, ~250 CU/s) |
 | `BACKOFF_TENTATIVAS` / `BACKOFF_BASE_MS` / `BACKOFF_TETO_MS` | `6` / `1000` / `30000` | Backoff on 429 |
@@ -238,7 +253,7 @@ Whichever option you choose, set the same variables as the `.env` file in the se
 
 ## Polling interval
 
-`POLL_INTERVAL_MS` (30 s by default) does not need to be aggressive. Sepolia produces a block about every 12 s, and the Register has no real-time requirement. Each Sepolia cycle costs one `eth_getLogs` call (plus one `eth_blockNumber`), so the interval sets the monthly Alchemy usage.
+The network profile sets it (see [Network profiles](#network-profiles-profilests)). On testnet an idle chain is polled every 5 min, and a chain with activity every 30 s. Each EVM tick costs one `eth_blockNumber` and one `eth_getLogs` per loop, and each Solana tick one `getSignaturesForAddress` per program, so the interval sets the monthly Alchemy usage.
 
 ## Future extensions (out of scope for this version)
 

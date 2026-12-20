@@ -6,6 +6,7 @@ import { createEvmSettlementSource } from "./exchange-evm";
 import { createSolanaSettlementSource } from "./exchange-solana";
 import { createJsonRpc } from "./exchange-rpc";
 import type { BackoffOptions } from "./rate-limit";
+import { createAdaptivePoll } from "./profiles";
 
 /**
  * Starts the Exchange settlement sources: one loop per configured network,
@@ -62,7 +63,13 @@ export function startExchangeIndexer(deps: {
     }
   }
 
-  async function run(name: string, pollMs: number, cycle: () => Promise<boolean>, startFn: () => Promise<void>) {
+  async function run(
+    name: string,
+    schedule: { pollIntervalMs: number; idleMaxMs: number },
+    cycle: () => Promise<{ upToDate: boolean; found: number }>,
+    startFn: () => Promise<void>,
+  ) {
+    const poll = createAdaptivePoll(schedule);
     // start() reads the cursor; retried until it works (e.g. migration 016 not applied yet).
     for (;;) {
       if (stopped) return;
@@ -80,17 +87,19 @@ export function startExchangeIndexer(deps: {
         await sleep(5_000);
         continue;
       }
-      let upToDate = true;
+      let result = { upToDate: true, found: 0, failed: false };
       try {
-        upToDate = await cycle();
+        result = { ...(await cycle()), failed: false };
       } catch (error) {
+        result.failed = true;
         console.error(`[exchange] ${name}: cycle error, retrying in the next one:`, error);
       }
       if (deps.dryRun) {
         console.log(`[dry-run] exchange ${name}: one cycle done`);
         return;
       }
-      if (upToDate) await sleep(pollMs);
+      const wait = poll.next(result);
+      if (wait > 0) await sleep(wait);
     }
   }
 
@@ -102,11 +111,11 @@ export function startExchangeIndexer(deps: {
       console.log(`[exchange] solana-devnet: program ${s.programId}, start slot ${s.startSlot}`);
       void run(
         s.network,
-        s.pollIntervalMs,
+        s,
         async () => {
           const r = await source.cycle();
           if (r.transactions > 0) console.log(`[exchange] solana-devnet: ${r.transactions} transaction(s), ${r.saved} settlement(s) — cursor slot ${source.cursor}`);
-          return true;
+          return { upToDate: true, found: r.transactions };
         },
         source.start,
       );
@@ -115,11 +124,11 @@ export function startExchangeIndexer(deps: {
       console.log(`[exchange] ${s.network}: NiaraSettlement ${s.settlement}, CashbackDistributor ${s.cashbackDistributor}, start block ${s.startBlock}, ${s.finality}`);
       void run(
         s.network,
-        s.pollIntervalMs,
+        s,
         async () => {
           const r = await source.cycle();
           if (r.saved > 0) console.log(`[exchange] ${s.network}: ${r.saved} settlement(s) — cursor block ${source.cursor}`);
-          return r.upToDate;
+          return { upToDate: r.upToDate, found: r.saved };
         },
         source.start,
       );

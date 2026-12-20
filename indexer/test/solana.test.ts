@@ -5,9 +5,10 @@
  * "Program data:" emitted by ANOTHER program must not become a ledger row,
  * even with our discriminator.
  *
- * Part 2 (network, optional): runs a cycle against the real devnet with an
- * in-memory database and checks that the program's real records are read and
- * that a second cycle saves nothing new. Skipped if SOLANA_TEST_NETWORK=0.
+ * Part 2 (network, opt-in): runs a cycle against devnet with an in-memory
+ * database and checks that the program's real records are read and that a
+ * second cycle saves nothing new. `npm test` never calls an RPC: it runs only
+ * with SOLANA_TEST_NETWORK=1 and SOLANA_RPC_URL set (no public-RPC fallback).
  */
 import { Connection, PublicKey } from "@solana/web3.js";
 import type { NewSignature } from "../db";
@@ -97,11 +98,11 @@ check(decodeAccount(Buffer.alloc(10)) === null, "account with the wrong discrimi
 // ── Part 2 ───────────────────────────────────────────────────────────────────────
 
 async function networkPart() {
-  if (process.env.SOLANA_TEST_NETWORK === "0") {
-    console.log("(network part skipped)");
+  if (process.env.SOLANA_TEST_NETWORK !== "1" || !process.env.SOLANA_RPC_URL) {
+    console.log("(network part skipped: set SOLANA_TEST_NETWORK=1 and SOLANA_RPC_URL to run it)");
     return;
   }
-  const connection = new Connection(process.env.SOLANA_RPC_URL ?? "https://api.devnet.solana.com", {
+  const connection = new Connection(process.env.SOLANA_RPC_URL, {
     commitment: "finalized",
     disableRetryOnRateLimit: true,
   });
