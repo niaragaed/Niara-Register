@@ -7,7 +7,7 @@
  * and pkijs then fails to parse the cut CMS. Cut by the outer element's own
  * length instead, as lib/pades/inspect.ts does.
  */
-export function derFromContents(hex: string): Uint8Array {
+export function derFromContents(hex: string): Uint8Array<ArrayBuffer> {
   const clean = hex.length % 2 ? hex + "0" : hex;
   const bytes = Uint8Array.from(clean.match(/../g) ?? [], (h) => parseInt(h, 16));
   if (bytes.length < 2 || bytes[0] !== 0x30) return bytes;
