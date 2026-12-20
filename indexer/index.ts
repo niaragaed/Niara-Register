@@ -1,4 +1,6 @@
 import "./safe-log";
+import { hostname } from "node:os";
+import { randomBytes } from "node:crypto";
 import { ethers } from "ethers";
 import { config } from "./config";
 import * as db from "./db";
@@ -21,6 +23,7 @@ import { createSharedEvmRpc, type SharedEvmRpc } from "./chain-rpc";
 import { createChainTick, runChainLoop, type ChainParticipant } from "./chain-loop";
 import { createBudgetRegistry, meteredFetch, meteredJsonRpc, rpcMethods } from "./cu-budget";
 import { createJsonRpc } from "./exchange-rpc";
+import { createLease, type Lease } from "./lease";
 
 // Entry point: wires the core (indexer.ts) to the real dependencies (Alchemy
 // RPC, Supabase, the real clock) and runs the loop.
@@ -223,17 +226,31 @@ function startChainLoops(): void {
     console.log(
       `[indexer] ${network}: one loop for ${chain.participants.map((p) => p.label).join(", ")} — poll ${schedule.pollIntervalMs / 1000}s, idle backoff up to ${schedule.idleMaxMs / 1000}s`,
     );
-    void runChainLoop(schedule, tick, sleep, undefined, budgets.meter(network));
+    void runChainLoop(schedule, tick, sleep, {
+      meter: budgets.meter(network),
+      // Only the holder of the "register-indexer" lease polls; the others serve HTTP only.
+      isActive: () => registerLease.isHeld(),
+      generation: () => registerLease.generation,
+      resume: async () => {
+        for (const p of chain.participants) await p.start?.();
+      },
+    });
   }
 }
 
 function evmParticipant(
   label: string,
-  idx: { cycle(): Promise<{ saved: number; upToDate: boolean }>; plan(head: number): { from: number; to: number; addresses: string[] } | null; checkpoint: number },
+  idx: {
+    start(): Promise<void>;
+    cycle(): Promise<{ saved: number; upToDate: boolean }>;
+    plan(head: number): { from: number; to: number; addresses: string[] } | null;
+    checkpoint: number;
+  },
   what: string,
 ): ChainParticipant {
   return {
     label,
+    start: () => idx.start(),
     plan: (head) => idx.plan(head),
     async cycle() {
       const r = await idx.cycle();
@@ -245,11 +262,12 @@ function evmParticipant(
 
 function solanaParticipant(
   label: string,
-  idx: { cycle(): Promise<{ transactions: number; saved: number }>; checkpoint: number },
+  idx: { start(): Promise<void>; cycle(): Promise<{ transactions: number; saved: number }>; checkpoint: number },
   what: string,
 ): ChainParticipant {
   return {
     label,
+    start: () => idx.start(),
     async cycle() {
       const { transactions, saved } = await idx.cycle();
       if (transactions > 0) console.log(`[indexer] ${label}: ${transactions} new transaction(s), ${saved} ${what} saved — checkpoint slot ${idx.checkpoint}`);
@@ -372,6 +390,7 @@ async function loop(): Promise<void> {
       "sepolia",
       {
         label: "sepolia v1 batch",
+        start: () => indexer.start(),
         plan: (head) => indexer.plan(head),
         async cycle() {
           // indexer.cycle() logs its own errors; catching up runs the next tick at once
@@ -470,6 +489,19 @@ const exchange = startExchangeIndexer({
 });
 
 // Public read API (exchange-api.ts), on every replica. EXCHANGE_API_DISABLED=1 turns it off.
+// Single active indexer (lease.ts): only the holder of the "register-indexer"
+// lease runs the Register chain loops; every replica still serves the API.
+// Same function and TTL as the Exchange lease (migration 016).
+const registerLease: Lease = createLease({
+  name: "register-indexer",
+  holder: `${process.env.RAILWAY_REPLICA_ID ?? hostname()}:${process.pid}:${randomBytes(4).toString("hex")}`,
+  ttlSeconds: exchangeConfig.lease.ttlSeconds,
+  store: exchangeDb,
+  sleep,
+  label: "[indexer]",
+});
+if (!config.dryRun) void registerLease.run();
+
 // /health carries this replica's CU budgets and reorg counters.
 if (exchangeConfig.api.enabled && !config.dryRun) {
   startApiServer({
@@ -480,6 +512,8 @@ if (exchangeConfig.api.enabled && !config.dryRun) {
     }),
     health: () => ({
       profile: profileName(),
+      // Whether this replica runs the Register loops (it holds the lease) or only serves HTTP.
+      indexer: { lease: registerLease.name, holder: registerLease.holder, active: registerLease.isHeld() },
       budgets: budgets.snapshots(),
       reorgs: [...sharedRpcs].map(([network, rpc]) => ({
         network,
@@ -495,7 +529,7 @@ if (exchangeConfig.api.enabled && !config.dryRun) {
 /** Frees the exchange lease (at most 5 s), then exits. */
 async function shutdown(signal: string): Promise<void> {
   console.log(`[indexer] shutting down (${signal})...`);
-  await Promise.race([exchange.stop(), sleep(5_000)]);
+  await Promise.race([Promise.all([exchange.stop(), registerLease.stop()]), sleep(5_000)]);
   process.exit(0);
 }
 process.on("SIGINT", () => void shutdown("SIGINT"));

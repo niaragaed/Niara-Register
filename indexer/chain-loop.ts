@@ -25,6 +25,8 @@ export type ChainParticipant = {
   plan?(head: number): Plan | null;
   /** `failed`: the source already logged its own error (e.g. the Sepolia v1 batch). */
   cycle(): Promise<{ found: number; upToDate: boolean; failed?: boolean }>;
+  /** Re-reads the source's cursor from the database (run each time the indexer lease is taken). */
+  start?(): Promise<void>;
 };
 
 export type TickResult = { found: number; upToDate: boolean; failed: boolean };
@@ -76,20 +78,56 @@ export function createChainTick(deps: {
   };
 }
 
+export type ChainLoopOptions = {
+  shouldStop?: () => boolean;
+  /** The chain's daily CU meter (cu-budget.ts): no tick while it is spent. */
+  meter?: CuMeter;
+  /** False while another instance holds the indexer lease (lease.ts): stand by, no RPC at all. */
+  isActive?: () => boolean;
+  /** The lease generation: when it changes, `resume` runs before the next tick. */
+  generation?: () => number;
+  /** Re-reads every source's cursor (another instance may have moved them while this one stood by). */
+  resume?: () => Promise<void>;
+  /** How often a standby instance looks at the lease again (5 s). */
+  standbyMs?: number;
+};
+
 /**
- * Runs a chain's tick forever on its adaptive schedule. Never throws. While the
- * chain's CU budget is spent (cu-budget.ts) it does not tick at all, and
- * resumes on the next UTC day.
+ * Runs a chain's tick forever on its adaptive schedule. Never throws.
+ *
+ * - Only the lease holder ticks (`isActive`); the other instances stand by.
+ * - Each time the lease is (re)taken, the sources re-read their cursors first.
+ * - While the chain's CU budget is spent (cu-budget.ts) it does not tick at
+ *   all, and resumes when the budget allows again.
  */
 export async function runChainLoop(
   schedule: { pollIntervalMs: number; idleMaxMs: number },
   tick: () => Promise<TickResult>,
   sleep: (ms: number) => Promise<void>,
-  shouldStop: () => boolean = () => false,
-  meter?: CuMeter,
+  options: ChainLoopOptions = {},
 ): Promise<void> {
+  const { shouldStop = () => false, meter, isActive, generation, resume } = options;
+  const standbyMs = options.standbyMs ?? 5_000;
   const poll = createAdaptivePoll(schedule);
+  let resumedAt: number | undefined;
   while (!shouldStop()) {
+    if (isActive && !isActive()) {
+      await sleep(standbyMs);
+      continue;
+    }
+    if (generation && resume) {
+      const g = generation();
+      if (g !== resumedAt) {
+        try {
+          await resume();
+          resumedAt = g;
+        } catch (error) {
+          console.error(`[indexer] could not re-read the cursors, retrying in ${standbyMs / 1000} s:`, (error as Error).message);
+          await sleep(standbyMs);
+          continue;
+        }
+      }
+    }
     if (await waitIfPaused(meter, sleep)) continue;
     const wait = poll.next(await tick());
     if (wait > 0) await sleep(wait);

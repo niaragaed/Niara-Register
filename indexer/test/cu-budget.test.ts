@@ -154,7 +154,7 @@ async function main() {
       const sleep = async (ms: number) => {
         now += ms;
       };
-      return runChainLoop({ pollIntervalMs: 30_000, idleMaxMs: 30_000 }, tick, sleep, () => ++rounds > 10, meter);
+      return runChainLoop({ pollIntervalMs: 30_000, idleMaxMs: 30_000 }, tick, sleep, { shouldStop: () => ++rounds > 10, meter });
     });
     await Promise.all(loops);
     check(budgets.meter("hyperevm-testnet").paused(), "hyperevm-testnet: paused after 2 ticks (140 of 100 CU)");
@@ -184,8 +184,7 @@ async function main() {
         sleeps.push(ms);
         now += ms;
       },
-      () => ++rounds > 8,
-      meter,
+      { shouldStop: () => ++rounds > 8, meter },
     );
     check(sleeps.slice(0, 6).every((ms) => ms === 600_000), "paused: no tick, the loop sleeps in steps of at most 10 min");
     check(tickTimes[0] === "2026-12-21T00:00:00.000Z", `first tick at midnight UTC (${tickTimes[0]})`);

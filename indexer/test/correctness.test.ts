@@ -224,7 +224,7 @@ function asParticipant(idx: ReturnType<typeof source>): ChainParticipant {
       async (ms) => {
         waits.push(ms);
       },
-      () => i >= found.length,
+      { shouldStop: () => i >= found.length },
     );
     check(waits.join(",") === "30000,60000,120000,240000,300000,300000,30000,30000,60000", `idle 30 s → 5 min, a burst back to 30 s (${waits.join(",")})`);
     const ticksPerDayIdle = 86_400_000 / 300_000;

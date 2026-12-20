@@ -137,7 +137,8 @@ export function createExchangeDb(supabase: SupabaseClient, opts: { dryRun?: bool
       p_holder: holder,
       p_ttl_seconds: ttlSeconds,
     });
-    if (error) throw new Error(`Failed to take the exchange indexer lease: ${error.message}`);
+    // Generic over the name: also the Register's "register-indexer" lease (lease.ts).
+    if (error) throw new Error(`Failed to take the indexer lease "${name}": ${error.message}`);
     return data === true;
   }
 

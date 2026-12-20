@@ -7,6 +7,7 @@ import { createSolanaSettlementSource } from "./exchange-solana";
 import { createJsonRpc } from "./exchange-rpc";
 import type { BackoffOptions } from "./rate-limit";
 import { createAdaptivePoll } from "./profiles";
+import { createLease } from "./lease";
 import { meteredJsonRpc, waitIfPaused, isBudgetPaused, type BudgetRegistry, type CuMeter } from "./cu-budget";
 
 /**
@@ -33,12 +34,11 @@ export function startExchangeIndexer(deps: {
 }) {
   const { cfg, db, sleep } = deps;
   const holder = `${process.env.RAILWAY_REPLICA_ID ?? hostname()}:${process.pid}:${randomBytes(4).toString("hex")}`;
-  const ttlMs = cfg.lease.ttlSeconds * 1000;
-  // Considered held only until 2/3 of the TTL after the last renewal: always
+  // lease.ts: held only until 2/3 of the TTL after the last renewal, always
   // short of the moment another instance could take it.
-  let heldUntil = 0;
+  const lease = createLease({ name: cfg.lease.name, holder, ttlSeconds: cfg.lease.ttlSeconds, store: db, sleep, label: "[exchange]" });
   let stopped = false;
-  const isHeld = () => !stopped && Date.now() < heldUntil;
+  const isHeld = () => !stopped && lease.isHeld();
 
   for (const s of cfg.sources) {
     if (!cfg.indexerEnabled || !s.enabled) {
@@ -50,22 +50,6 @@ export function startExchangeIndexer(deps: {
   const active = cfg.indexerEnabled ? cfg.sources.filter((s) => s.enabled && s.missing.length === 0) : [];
   if (active.length === 0) return { holder, stop: async () => {} };
 
-  async function leaseLoop(): Promise<void> {
-    let had = false;
-    while (!stopped) {
-      const attemptAt = Date.now();
-      try {
-        const ok = await db.tryLease(cfg.lease.name, holder, cfg.lease.ttlSeconds);
-        heldUntil = ok ? attemptAt + (ttlMs * 2) / 3 : 0;
-        if (ok !== had) console.log(`[exchange] lease ${ok ? "taken" : "held by another instance — waiting"} (${holder})`);
-        had = ok;
-      } catch (error) {
-        console.error("[exchange] lease renewal failed:", (error as Error).message);
-      }
-      await sleep(ttlMs / 3);
-    }
-  }
-
   async function run(
     name: string,
     schedule: { pollIntervalMs: number; idleMaxMs: number },
@@ -74,22 +58,25 @@ export function startExchangeIndexer(deps: {
     meter?: CuMeter,
   ) {
     const poll = createAdaptivePoll(schedule);
-    // start() reads the cursor; retried until it works (e.g. migration 016 not applied yet).
-    for (;;) {
-      if (stopped) return;
-      try {
-        await startFn();
-        break;
-      } catch (error) {
-        console.error(`[exchange] ${name}: did not start, retrying in 60 s:`, (error as Error).message);
-        await sleep(60_000);
-      }
-    }
+    // start() reads the cursor: only while holding the lease, and again each
+    // time the lease is re-taken (another instance may have moved the cursor
+    // meanwhile). Retried every 60 s until it works.
+    let startedAt = -1;
     for (;;) {
       if (stopped) return;
       if (!isHeld()) {
         await sleep(5_000);
         continue;
+      }
+      if (startedAt !== lease.generation) {
+        try {
+          await startFn();
+          startedAt = lease.generation;
+        } catch (error) {
+          console.error(`[exchange] ${name}: did not start, retrying in 60 s:`, (error as Error).message);
+          await sleep(60_000);
+          continue;
+        }
       }
       // Daily CU budget spent on this chain: no polling until the next UTC day.
       if (await waitIfPaused(meter, sleep)) continue;
@@ -110,7 +97,7 @@ export function startExchangeIndexer(deps: {
     }
   }
 
-  void leaseLoop();
+  void lease.run();
   const meterOf = (network: string) => deps.budgets?.meter(network);
   const rpcOf = (network: string, url: string) => {
     const meter = meterOf(network);
@@ -154,11 +141,7 @@ export function startExchangeIndexer(deps: {
     /** Stops the loops and frees the lease, so the next deployment takes over at once. */
     async stop(): Promise<void> {
       stopped = true;
-      try {
-        await db.releaseLease(cfg.lease.name, holder);
-      } catch {
-        // It expires on its own.
-      }
+      await lease.stop();
     },
   };
 }
