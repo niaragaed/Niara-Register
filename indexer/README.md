@@ -290,7 +290,7 @@ Environment variable names are kept as they were (some are in Portuguese, e.g. `
 
 ## Continuous operation (production)
 
-This process must always be running (a `while (true)` polling loop). It is not serverless or a cron job, so it does not run on Vercel, which does not support long-running processes. In production it runs on **Railway** as a worker service (Root Directory `/indexer`, start command `npm start`). Other options:
+This process must always be running (a `while (true)` polling loop). It is not serverless or a cron job, so it does not run on Vercel, which does not support long-running processes. In production it runs on **Railway** as a worker service (Root Directory `/indexer`, start command `npm start`), deployed from the `main` branch; the deploy order for the CU-reduction release, with a rollback per step, is in [`docs/deploy-r1b.md`](docs/deploy-r1b.md). Other options:
 
 - **Render** (worker service)
 - **Fly.io** (`fly launch` with a minimal `Dockerfile`, not included yet)

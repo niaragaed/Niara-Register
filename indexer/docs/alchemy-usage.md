@@ -331,8 +331,9 @@ every tick, so the interval stays at the base.
 - The Register's target, under 0.3M CU/day, holds with every chain on Alchemy (222k to 245k).
   An event resets a chain to 30 s, and climbing back to 300 s takes 4 ticks, so each burst of
   activity adds about 300 CU over idle.
-- The Register loops run on every replica (no lease). With 2 replicas, double the Register part
-  of every figure. The Exchange runs only on the lease holder.
+- Written for R1, when the Register loops ran on every replica (with 2 replicas, double the
+  Register part of every figure). Since R1b they run only on the holder of the
+  `register-indexer` lease, like the Exchange, so the figures hold for any replica count.
 - Not in the table: the public API's head reader (`GET /v1/networks`) calls the head once per 30 s
   per network while someone keeps the page open. That is at most 2,880 × 20 = 57.6k/day per
   network, and it is charged to the same budget (E).
