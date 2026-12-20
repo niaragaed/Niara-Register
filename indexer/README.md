@@ -44,6 +44,8 @@ Rate limits (HTTP 429 / "compute units per second"): ethers' silent retry is tur
 
 Cost projection and the reasoning behind the values: [`docs/alchemy-usage.md`](docs/alchemy-usage.md). Overrides, highest first: a source's own existing variable (`POLL_INTERVAL_MS`, `BLOCK_RANGE_CHUNK`, `<PREFIX>_POLL_INTERVAL_MS`, `<PREFIX>_BLOCK_RANGE_CHUNK`, `<PREFIX>_CONFIRMACOES`, `SOLANA_POLL_INTERVAL_MS`, `EXCHANGE_…_POLL_INTERVAL_MS`, `EXCHANGE_…_MAX_BLOCK_RANGE`), then `PROFILE_<FAMILY>_POLL_MS`, `PROFILE_<FAMILY>_IDLE_MAX_MS`, `PROFILE_<FAMILY>_MAX_BLOCK_RANGE`, `PROFILE_<FAMILY>_CONFIRMATIONS`, `PROFILE_<FAMILY>_OVERLAP_BLOCKS`, `PROFILE_<FAMILY>_DAILY_CU_BUDGET` (family in capitals: `ETHEREUM`, `BASE`, `ROBINHOOD`, `HYPEREVM`, `TEMPO`, `SOLANA`). Startup prints one `[indexer] profile …` line per network and one `profile override: …` line for every override that is set: **unset a stale one** (e.g. `HYPEREVM_BLOCK_RANGE_CHUNK=10`, `BLOCK_RANGE_CHUNK=10`) or it keeps the old cost.
 
+**Projection and push.** Before → after → mainnet CU per day, and WebSockets and webhooks compared with polling: [`docs/alchemy-usage.md`](docs/alchemy-usage.md), F1 and F3. Recommendation: keep polling on testnet; with the `mainnet` profile, add one WebSocket log subscription per chain as a **trigger only** (a notification schedules the chain's normal tick once the block is confirmed), with the adaptive poll kept as the gap filler.
+
 ### Daily CU budget per chain (`cu-budget.ts`)
 
 Every JSON-RPC request is charged **before it is sent**, at Alchemy's price for its method (`eth_getLogs` 60, `eth_getBlockByNumber` 20, `eth_blockNumber` 10, `eth_call` 26, `getSignaturesForAddress` 40, `getTransaction` 40, `getSlot` 20, `getAccountInfo` 10; a method missing from the table counts 26, with one warning). One meter per chain, shared by every source on it in the process (Register, Exchange settlements, the API's head reader). At 80% of the day's budget: `[budget] <network>: N of B CU spent today (80%)`. At 100%: `[budget] <network>: daily CU budget reached … polling paused until <next UTC midnight>`; that chain's loops stop ticking and any request still issued fails without reaching the network. **Other chains keep polling.** At 00:00 UTC: `[budget] <network>: new UTC day …, polling resumed`.
@@ -53,7 +55,7 @@ Every JSON-RPC request is charged **before it is sent**, at Alchemy's price for 
 | `testnet` | 100,000 CU on each EVM chain, 150,000 on Solana |
 | `mainnet` | 750,000 on Ethereum, 4,000,000 on Base, Robinhood, HyperEVM and Tempo, 5,000,000 on Solana |
 
-Override with `PROFILE_<FAMILY>_DAILY_CU_BUDGET` (`0` turns the guard off; the CU are still counted). The counter lives in memory: a restart starts the day at zero, and with several replicas each one counts its own requests. `GET /health` shows the counters of the replica that answers (below).
+Defaults and their sizing: [`docs/alchemy-usage.md`](docs/alchemy-usage.md), F2. Override with `PROFILE_<FAMILY>_DAILY_CU_BUDGET` (`0` turns the guard off; the CU are still counted). The counter lives in memory: a restart starts the day at zero, and with several replicas each one counts its own requests. `GET /health` shows the counters of the replica that answers (below).
 
 ## Additional EVM networks (`evm-signatures.ts`)
 

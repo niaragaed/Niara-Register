@@ -40,11 +40,11 @@ once. "Cycle" below means one turn of that loop.
 | | `eth_getBlockByNumber` | once per block that has an event | — | `indexer.ts:143` |
 | | `eth_call` (decimals, symbol, moeda, metadata) | per event, cached per offering | — | `indexer.ts:112-118`, `tokens.ts` |
 | | `eth_getLogs` (catch-up, backfill) | only when a source is behind or a new offering needs a backfill | up to 60 calls per cycle (`CHUNKS_ATRASO_POR_CICLO`), 300 ms apart | `indexer.ts:397-468`, `config.ts:155-156` |
-| | sleep | 30 s (`POLL_INTERVAL_MS`) | | `index.ts:642`, `config.ts:146` |
+| | sleep | 30 s (`POLL_INTERVAL_MS`) | | `index.ts:359`, `config.ts:146` |
 | `sepolia-v2` | `eth_blockNumber` | every cycle | — | `v2.ts:275` |
 | | `eth_getLogs` | every cycle with a new safe block | checkpoint + 1 → latest − 5, chunks of 500; addresses: SignatureRegistryV2, V3, TransferableRecordRegistry | `v2.ts:296-305`, `config.ts:294-295` |
 | | `eth_getBlockByNumber` | per block with a transferable-record event | — | `v2.ts:250` |
-| | sleep | 30 s (`POLL_INTERVAL_MS`) | | `index.ts:447`, `config.ts:119` |
+| | sleep | 30 s (`POLL_INTERVAL_MS`) | | `index.ts:164`, `config.ts:119` |
 
 Two loops on the same chain read the same head and send two `eth_getLogs` per 30 s.
 
@@ -53,38 +53,38 @@ Two loops on the same chain read the same head and send two `eth_getLogs` per 30
 | Loop | Call | When | Range / filter | Code |
 |---|---|---|---|---|
 | `hyperevm-testnet-assinaturas` | `eth_blockNumber` | every cycle | — | `evm-signatures.ts:124` |
-| | `eth_getLogs` | per **10-block** range, 4 at once, up to 30 ranges per cycle, 1 s between rounds | checkpoint + 1 → latest − 2; address RegistroAssinaturas | `evm-signatures.ts:127-142`, `parallel-scan.ts:224-286`, `config.ts:255-260` |
-| | sleep | 30 s (`HYPEREVM_POLL_INTERVAL_MS`) when up to date | | `index.ts:517`, `config.ts:61` |
+| | `eth_getLogs` | per **10-block** range, 4 at once, up to 30 ranges per cycle, 1 s between rounds | checkpoint + 1 → latest − 2; address RegistroAssinaturas | `evm-signatures.ts:127-142`, `parallel-scan.ts:53-115`, `config.ts:255-260` |
+| | sleep | 30 s (`HYPEREVM_POLL_INTERVAL_MS`) when up to date | | `index.ts:234`, `config.ts:61` |
 | `hyperevm-testnet-v2` | `eth_blockNumber` | every cycle | — | `v2.ts:275` |
 | | `eth_getLogs` | per **10-block** range, 4 at once | checkpoint + 1 → latest − 2; addresses V2, V3, ETR | `v2.ts:277-294`, `config.ts:331-335` |
 | | `eth_getBlockByNumber` | per block with an ETR event | — | `v2.ts:250` |
-| | sleep | 30 s (`POLL_INTERVAL_MS`) | | `index.ts:447` |
+| | sleep | 30 s (`POLL_INTERVAL_MS`) | | `index.ts:164` |
 
 A refused or timed-out range is halved and retried (`chunking.ts:203-231`,
-`parallel-scan.ts:262-281`). A 429 waits 1 s, 2 s, 4 s and so on, up to 6 attempts
-(`rate-limit.ts:306-324`).
+`parallel-scan.ts:93-111`). A 429 waits 1 s, 2 s, 4 s and so on, up to 6 attempts
+(`rate-limit.ts:40-58`).
 
 ### Solana devnet. Exchange source on Alchemy, 3 Register loops on `SOLANA_RPC_URL`
 
 | Loop | Call | When | Code |
 |---|---|---|---|
-| `exchange-solana-devnet` (`EXCHANGE_SOLANA_RPC_URL`) | `getSlot` (finalized) | every cycle | `exchange-solana.ts:508` |
-| | `getSignaturesForAddress` (limit 1000, `before` pagination down to the cursor slot) | every cycle | `exchange-solana.ts:422-446` |
-| | `getTransaction` | per new signature | `exchange-solana.ts:461` |
-| | `getAccountInfo` | per mint, first time seen | `exchange-solana.ts:451` |
+| `exchange-solana-devnet` (`EXCHANGE_SOLANA_RPC_URL`) | `getSlot` (finalized) | every cycle | `exchange-solana.ts:131` |
+| | `getSignaturesForAddress` (limit 1000, `before` pagination down to the cursor slot) | every cycle | `exchange-solana.ts:45-70` |
+| | `getTransaction` | per new signature | `exchange-solana.ts:86` |
+| | `getAccountInfo` | per mint, first time seen | `exchange-solana.ts:75` |
 | | sleep | 30 s (`EXCHANGE_SOLANA_POLL_INTERVAL_MS`) | `exchange.ts:93`, `exchange-config.ts:173` |
 | `solana-assinaturas`, `solana-v2` (same program, two loops), `pmes-solana` | `getSignaturesForAddress` (limit 1000, down to the checkpoint slot) | every cycle, each loop | `solana.ts:199-219`, `v2.ts:463-480`, `pmes-solana.ts:230` |
 | | `getTransaction`, `getAccountInfo` | per new signature / event | `solana.ts:222,232`, `v2.ts:483,500`, `pmes-solana.ts:246,364` |
-| | sleep | 30 s (`SOLANA_POLL_INTERVAL_MS`, `PMES_SOLANA_POLL_INTERVAL_MS`) | `index.ts:462,539,557` |
+| | sleep | 30 s (`SOLANA_POLL_INTERVAL_MS`, `PMES_SOLANA_POLL_INTERVAL_MS`) | `index.ts:256,179,274` |
 
 The public API's `GET /v1/networks` also reads `getSlot` (Solana) or the finalized block (EVM) for
-each Exchange network, cached for 30 s, only when someone opens the page (`exchange-head.ts:561-595`).
+each Exchange network, cached for 30 s, only when someone opens the page (`exchange-head.ts:15-54`).
 
 ### Other EVM networks (Base Sepolia, Robinhood, Tempo) and Exchange EVM sources
 
 These use the same code as HyperEVM, with chunks of 200, 2000 and 5000. Each network has 2 Register
 loops, plus one Exchange loop per network with `eth_getBlockByNumber("finalized")` and `eth_getLogs`
-over 2 addresses and 2 topics (`exchange-evm.ts:190,330`). None of them shows on the Alchemy
+over 2 addresses and 2 topics (`exchange-evm.ts:49,189`). None of them shows on the Alchemy
 dashboard, so their RPCs are not this Alchemy app (see [Gaps](#gaps-and-findings)).
 
 ### Cursors and restarts
@@ -93,7 +93,7 @@ dashboard, so their RPCs are not this Alchemy app (see [Gaps](#gaps-and-findings
   Exchange: `exchange-db.ts:147,153`). It is saved after every range (`evm-signatures.ts:117`,
   `v2.ts:269`), every batch (`indexer.ts:382`), or at the end of a Solana cycle (`solana.ts:275`).
 - On restart each source reads its cursor back (`indexer.ts:519-524`, `evm-signatures.ts:79`,
-  `v2.ts:237`, `solana.ts:195`, `exchange-solana.ts:419`) and resumes there: **no rescan**. What
+  `v2.ts:237`, `solana.ts:195`, `exchange-solana.ts:42`) and resumes there: **no rescan**. What
   is lost is in-memory only: the learned range size and concurrency (`chunking.ts`), and the
   token and mint caches.
 - During a deploy, Railway runs the old and new instances side by side for a while. The Register
@@ -111,9 +111,9 @@ dashboard, so their RPCs are not this Alchemy app (see [Gaps](#gaps-and-findings
   head. Before Alchemy, both HyperEVM sources were on the public RPC, which reached at most about
   5.4 blocks/s with frequent 5 s timeouts (README, "Parallel ranges"; commit `3a3410f`), so they
   were behind when `HYPEREVM_RPC_URL` moved to Alchemy. A source that is behind does not sleep
-  (`index.ts:447,517`) and runs 4 ranges at once.
+  (`index.ts:164,234`) and runs 4 ranges at once.
 - This is an inference from the arithmetic and the code. Railway's logs for Dec 1–2 would
-  confirm it with the `blocks/s, N blocks behind, ETA` lines (`parallel-scan.ts:305-310`).
+  confirm it with the `blocks/s, N blocks behind, ETA` lines (`parallel-scan.ts:134-139`).
 
 ### Why HyperEVM costs about 3× Sepolia
 
@@ -152,7 +152,7 @@ dashboard figures are the Dec 3–19 steady state unless noted.
 
 1. **The Register's own Solana loops are not on this Alchemy app.** `getSignaturesForAddress`
    and `getSlot` have the same call count (2,711/day, one 31.9 s loop). Only
-   `exchange-solana.ts:508` plus `:426` call both once per cycle. The three Register Solana loops
+   `exchange-solana.ts:131` plus `:51` call both once per cycle. The three Register Solana loops
    would add ≥ 3 × 2,880 × 40 = 346k CU/day of `getSignaturesForAddress`, and that is missing. So
    `SOLANA_RPC_URL` points elsewhere: the default `https://api.devnet.solana.com`
    (`config.ts:183`) or another provider. Either breaks "Alchemy is the only provider". The
@@ -287,3 +287,112 @@ HyperEVM source is off, so on Alchemy this changes nothing. F1 counts them separ
   `withBackoff` and `fetchAdaptive` not retrying or shrinking on a spent budget; the ethers,
   web3.js and Exchange JSON-RPC wiring against a local mock server; the `/health` fields, and
   `/health` staying 200 when the extra fields fail.
+
+## F. Projection and push alternatives
+
+All figures are CU per day from the per-call prices above, with these per-tick costs
+(after C):
+
+- EVM Register tick: one `eth_blockNumber` (10) + one `eth_getLogs` (60) = **70**, whatever the
+  number of sources on the chain. A tick with no new safe block sends no `eth_getLogs` (10).
+- EVM Exchange tick: `eth_getBlockByNumber("finalized")` (20) + `eth_getLogs` (60) = **80**.
+- Solana Register tick: 3 × `getSignaturesForAddress` (40) = **120**: `solana`, `solana-v2`
+  and `pmes-solana` each ask once, and `until` makes an idle answer an empty page.
+- Solana Exchange tick: `getSlot` (20) + `getSignaturesForAddress` (40) = **60**.
+- Per event, on top: `eth_getBlockByNumber` (20) per EVM block with events that needs a
+  timestamp, `getTransaction` (40) per new Solana signature, `getAccountInfo` (10) per new mint.
+
+Ticks per day: idle at the testnet ceiling (300 s) 288; at the testnet base (30 s, an event
+every tick) 2,880; mainnet 4 s / 8 s → 21,600 / 10,800; Ethereum mainnet 12 s / 24 s → 7,200 /
+3,600. "Idle" means no events, so the interval sits at the ceiling. "Busy" means events in
+every tick, so the interval stays at the base.
+
+### F1. Before → after → mainnet
+
+| Chain | Before (dashboard, Dec 3–19) | After, testnet, idle | After, testnet, busy bound | Mainnet profile, polling (idle – busy) | Mainnet, WebSocket trigger + 5 min poll (F3) |
+|---|---|---|---|---|---|
+| Ethereum Sepolia / mainnet | 0.40M | 20.2k | 202k | 0.25M – 0.50M | 20.2k + ~110/event |
+| HyperEVM | 1.26M | 20.2k (+23.0k when the Exchange source is on) | 202k (+230k) | 1.62M – 3.24M | 43.2k + ~120/event |
+| Solana (Register + Exchange) | 0.17M (Exchange only on Alchemy) | 17.3k on Alchemy today; 51.8k once the Register loops are | 518k | 1.94M – 3.89M | 51.8k + ~200/transaction |
+| Base | ~0 (not this app; 18k over 19 days, likely the Wallet) | 43.2k once on Alchemy | 432k | 1.62M – 3.24M | 43.2k + ~120/event |
+| Robinhood | not on Alchemy | 43.2k once on Alchemy | 432k | 1.62M – 3.24M | 43.2k + ~120/event |
+| Tempo | not on Alchemy | 43.2k once on Alchemy | 432k | 1.62M – 3.24M | 43.2k + ~120/event |
+| **Total** | **1.83M/day ≈ 55M/month** | **57.6k/day ≈ 1.7M/month** on today's Alchemy set (Sepolia, HyperEVM Register, Exchange Solana); **222k** with every chain on Alchemy and the Exchange HyperEVM source off, **245k** with it on | 2.4M/day, only if every chain had events every 30 s all day (the budgets of F2 stop that first) | **8.7M – 17.4M/day ≈ 260M – 520M/month** (about $130 – $250 a month at $0.50 per 1M CU up to 300M, $0.45 after) | **≈ 0.25M/day + events** |
+
+- Today's Alchemy set falls from 1.83M to about 0.06M CU/day (−97%). HyperEVM alone falls
+  from 1.26M to 20k: the 10-block range was the cost, not the polling.
+- The Register's target, under 0.3M CU/day, holds with every chain on Alchemy (222k to 245k).
+  An event resets a chain to 30 s, and climbing back to 300 s takes 4 ticks, so each burst of
+  activity adds about 300 CU over idle.
+- The Register loops run on every replica (no lease). With 2 replicas, double the Register part
+  of every figure. The Exchange runs only on the lease holder.
+- Not in the table: the public API's head reader (`GET /v1/networks`) calls the head once per 30 s
+  per network while someone keeps the page open. That is at most 2,880 × 20 = 57.6k/day per
+  network, and it is charged to the same budget (E).
+
+### F2. Default daily budgets
+
+| Profile | Chain | Budget | Expected | Headroom |
+|---|---|---|---|---|
+| `testnet` | each EVM chain | 100,000 | 20.2k (Register) – 43.2k (with Exchange), idle | about 2.3× – 5×; a runaway like the old HyperEVM 1.26M/day stops within about 2 hours |
+| `testnet` | Solana | 150,000 | 51.8k idle | about 3× |
+| `mainnet` | Ethereum | 750,000 | 0.25M – 0.50M | 1.5× the busy bound |
+| `mainnet` | Base, Robinhood, HyperEVM, Tempo | 4,000,000 | 1.62M – 3.24M | 1.2× the busy bound |
+| `mainnet` | Solana | 5,000,000 | 1.94M – 3.89M | 1.3× the busy bound |
+
+On testnet the sum is 650k/day (19.5M a month) with every chain on Alchemy, and 350k on today's
+set: even every chain at its ceiling leaves most of the 50M monthly limit to the Wallet. The
+trade-off: an EVM testnet chain that has events every 30 s for more than about 5 hours (12 on
+Sepolia, which has no Exchange source) reaches its budget and waits for the next UTC day. For a
+load test, raise `PROFILE_<FAMILY>_DAILY_CU_BUDGET` for that run. The mainnet budgets sit above
+the busy bound, because there a real activity peak must not pause indexing. They only catch a
+runaway.
+
+### F3. WebSockets and webhooks against polling
+
+Alchemy prices, from the compute-unit cost page and the pricing page (read 2026-12-20):
+
+- **WebSocket subscriptions** (`eth_subscribe` "logs", Solana `logsSubscribe`): `eth_subscribe`
+  costs 10 CU per call, and what the subscription delivers is billed by bandwidth, **0.04 CU per
+  byte**. A log notification of about 1,000 bytes costs about 40 CU. Solana's WebSocket table on
+  the same page lists ".0002" per byte, which contradicts the general 0.04 figure. Budget with
+  0.04 until Alchemy confirms. Limits: 2,000 connections (paid tiers), 1,000 subscriptions per
+  connection. Alchemy documents a Solana devnet WebSocket endpoint
+  (`wss://solana-devnet.streaming.alchemy.com/v2/<key>`) and a Sepolia one. **No HyperEVM
+  testnet WebSocket support was found in the docs.**
+- **Custom Webhooks**: billed by bandwidth too, 0.04 CU per byte, so the same ~40 CU per event.
+  One network per webhook, and chain support is listed on the dashboard's Chains page; it is not
+  confirmed for HyperEVM testnet, Robinhood or Tempo. Webhooks need a public HTTPS endpoint on
+  the indexer, signature verification on every delivery, and routing to the right replica.
+- **Polling** (this indexer): 70 – 80 CU per EVM tick and 60 – 120 per Solana tick, whether or not
+  anything happened. Pay As You Go: $0.50 per 1M CU up to 300M a month, $0.45 after, throughput
+  10,000 CU/s. The Free tier is 30M CU a month.
+
+What push changes:
+
+| | Polling (testnet profile) | Polling (mainnet profile) | WebSocket trigger + slow poll | Webhooks + slow poll |
+|---|---|---|---|---|
+| Idle cost per EVM chain | 20 – 43k/day | 1.6 – 3.2M/day | 20 – 43k/day (the slow poll) + ~0 | same as WebSocket |
+| Cost per event | ~0 extra (it rides a tick) | ~0 extra | ~40 (notification) + one 70 – 80 CU tick | ~40 + one tick |
+| Latency | 30 s – 5 min + confirmations | 4 – 8 s + confirmations | confirmations only | confirmations + delivery |
+| Gaps (disconnect, missed delivery) | none: the cursor reads every range | none | filled by the slow poll from the cursor | filled by the slow poll |
+| Reorgs | confirmations + overlap audit | same | notifications arrive at the head (`removed: true` on a reorg); the confirmed range is still read by the poll | same |
+| New surface | none | none | one outbound connection per chain | a public inbound endpoint, signature checks, replica routing |
+| Availability for our chains | all | all | Sepolia and Solana devnet documented, HyperEVM testnet not | per dashboard, unconfirmed for three testnets |
+
+**Recommendation: WebSocket subscriptions as a trigger, with polling kept as the source of
+truth, adopted together with the `mainnet` profile.** One `eth_subscribe("logs")` per EVM chain
+over the same addresses, and one `logsSubscribe` per Solana program (the Register, PMEs and
+Exchange programs). A notification never writes anything. It only schedules that chain's
+normal tick for when the event's block is `confirmations` deep, and that tick does the work with
+the confirmed `eth_getLogs`, overlap, reorg audit and idempotent writes it already has. The
+adaptive poll stays on at the testnet ceiling (5 min) as the gap filler after a disconnect,
+a missed notification or a restart. The cursor makes the fill exact. On mainnet this costs 20k –
+52k CU/day per chain plus about 110 – 200 per event, against 1.6M – 3.9M for 4 s polling, and the latency
+falls to the confirmation depth. Webhooks cost the same per event, but they need an inbound
+public endpoint and carry less certain chain support, so they are not recommended.
+
+On testnet keep plain polling for now. Push would save at most the idle 57.6k CU/day of today's set
+(about $0.90 a month), HyperEVM testnet has no documented WebSocket endpoint, and the budget
+already caps a runaway. The trigger is worth building when the first chain moves to mainnet,
+because that is where polling at 4 s would cost $130 – $250 a month.
