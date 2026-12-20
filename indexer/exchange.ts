@@ -7,6 +7,7 @@ import { createSolanaSettlementSource } from "./exchange-solana";
 import { createJsonRpc } from "./exchange-rpc";
 import type { BackoffOptions } from "./rate-limit";
 import { createAdaptivePoll } from "./profiles";
+import { meteredJsonRpc, waitIfPaused, isBudgetPaused, type BudgetRegistry, type CuMeter } from "./cu-budget";
 
 /**
  * Starts the Exchange settlement sources: one loop per configured network,
@@ -27,6 +28,8 @@ export function startExchangeIndexer(deps: {
   backoff: Omit<BackoffOptions, "sleep">;
   sleep: (ms: number) => Promise<void>;
   dryRun: boolean;
+  /** Per-chain CU budgets (cu-budget.ts), shared with the Register sources of the same chain. */
+  budgets?: BudgetRegistry;
 }) {
   const { cfg, db, sleep } = deps;
   const holder = `${process.env.RAILWAY_REPLICA_ID ?? hostname()}:${process.pid}:${randomBytes(4).toString("hex")}`;
@@ -68,6 +71,7 @@ export function startExchangeIndexer(deps: {
     schedule: { pollIntervalMs: number; idleMaxMs: number },
     cycle: () => Promise<{ upToDate: boolean; found: number }>,
     startFn: () => Promise<void>,
+    meter?: CuMeter,
   ) {
     const poll = createAdaptivePoll(schedule);
     // start() reads the cursor; retried until it works (e.g. migration 016 not applied yet).
@@ -87,12 +91,15 @@ export function startExchangeIndexer(deps: {
         await sleep(5_000);
         continue;
       }
+      // Daily CU budget spent on this chain: no polling until the next UTC day.
+      if (await waitIfPaused(meter, sleep)) continue;
       let result = { upToDate: true, found: 0, failed: false };
       try {
         result = { ...(await cycle()), failed: false };
       } catch (error) {
         result.failed = true;
-        console.error(`[exchange] ${name}: cycle error, retrying in the next one:`, error);
+        if (isBudgetPaused(error)) console.warn(`[exchange] ${name}: ${(error as Error).message}`);
+        else console.error(`[exchange] ${name}: cycle error, retrying in the next one:`, error);
       }
       if (deps.dryRun) {
         console.log(`[dry-run] exchange ${name}: one cycle done`);
@@ -104,10 +111,15 @@ export function startExchangeIndexer(deps: {
   }
 
   void leaseLoop();
+  const meterOf = (network: string) => deps.budgets?.meter(network);
+  const rpcOf = (network: string, url: string) => {
+    const meter = meterOf(network);
+    return meter ? meteredJsonRpc(meter, createJsonRpc(url)) : createJsonRpc(url);
+  };
 
   for (const s of active) {
     if (s.kind === "solana") {
-      const source = createSolanaSettlementSource({ cfg: s, rpc: createJsonRpc(s.rpcUrl), db, backoff: deps.backoff, sleep });
+      const source = createSolanaSettlementSource({ cfg: s, rpc: rpcOf(s.network, s.rpcUrl), db, backoff: deps.backoff, sleep });
       console.log(`[exchange] solana-devnet: program ${s.programId}, start slot ${s.startSlot}`);
       void run(
         s.network,
@@ -118,9 +130,10 @@ export function startExchangeIndexer(deps: {
           return { upToDate: true, found: r.transactions };
         },
         source.start,
+        meterOf(s.network),
       );
     } else {
-      const source = createEvmSettlementSource({ cfg: s, rpc: createJsonRpc(s.rpcUrl), db, backoff: deps.backoff, sleep });
+      const source = createEvmSettlementSource({ cfg: s, rpc: rpcOf(s.network, s.rpcUrl), db, backoff: deps.backoff, sleep });
       console.log(`[exchange] ${s.network}: NiaraSettlement ${s.settlement}, CashbackDistributor ${s.cashbackDistributor}, start block ${s.startBlock}, ${s.finality}`);
       void run(
         s.network,
@@ -131,6 +144,7 @@ export function startExchangeIndexer(deps: {
           return { upToDate: r.upToDate, found: r.saved };
         },
         source.start,
+        meterOf(s.network),
       );
     }
   }

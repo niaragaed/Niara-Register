@@ -1,3 +1,5 @@
+import { isBudgetPaused } from "./cu-budget";
+
 /**
  * RPC rate limit (HTTP 429 / Alchemy's "compute units per second").
  *
@@ -13,6 +15,8 @@
  */
 
 export function isRateLimit(error: unknown): boolean {
+  // Our own daily CU budget (cu-budget.ts) is never retried.
+  if (isBudgetPaused(error)) return false;
   // A wrapped error (e.g. "Failed to read decimals()…" in tokens.ts) carries the
   // original in `cause`.
   const cause = (error as { cause?: unknown })?.cause;

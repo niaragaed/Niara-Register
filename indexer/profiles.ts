@@ -18,7 +18,7 @@
  *
  * Precedence for a source's value: its own existing variable (e.g.
  * HYPEREVM_POLL_INTERVAL_MS, BLOCK_RANGE_CHUNK, HYPEREVM_CONFIRMACOES) >
- * PROFILE_<FAMILY>_{POLL_MS,IDLE_MAX_MS,MAX_BLOCK_RANGE,CONFIRMATIONS,OVERLAP_BLOCKS} > the profile.
+ * PROFILE_<FAMILY>_{POLL_MS,IDLE_MAX_MS,MAX_BLOCK_RANGE,CONFIRMATIONS,OVERLAP_BLOCKS,DAILY_CU_BUDGET} > the profile.
  * Startup prints the effective values and every override found.
  */
 
@@ -40,6 +40,14 @@ export type ChainProfile = {
    * and a reorg below the cursor is noticed. Writes are idempotent.
    */
   overlapBlocks: number;
+  /**
+   * Alchemy CU this process may spend on the chain per UTC day (cu-budget.ts):
+   * a warning at 80%, the chain's polling paused at 100% until the next UTC
+   * day. 0 turns the guard off (the CU are still counted). Sized from the
+   * projection in docs/alchemy-usage.md, F2: several times the expected spend,
+   * so only a runaway hits it.
+   */
+  dailyCuBudget: number;
 };
 
 const testnet = (confirmations: number, overlapBlocks: number): ChainProfile => ({
@@ -48,6 +56,7 @@ const testnet = (confirmations: number, overlapBlocks: number): ChainProfile => 
   maxBlockRange: 10_000,
   confirmations,
   overlapBlocks,
+  dailyCuBudget: 100_000,
 });
 
 export const PROFILES: Record<ProfileName, Record<ChainFamily, ChainProfile>> = {
@@ -57,15 +66,15 @@ export const PROFILES: Record<ProfileName, Record<ChainFamily, ChainProfile>> = 
     robinhood: testnet(20, 240), // ~250 ms blocks: 5 s, 1 min
     hyperevm: testnet(2, 60), // ~1 s blocks, HyperBFT one-block finality
     tempo: testnet(2, 120), // ~0.5 s blocks, deterministic finality
-    solana: { ...testnet(0, 0), maxBlockRange: 0 },
+    solana: { ...testnet(0, 0), maxBlockRange: 0, dailyCuBudget: 150_000 },
   },
   mainnet: {
-    ethereum: { pollIntervalMs: 12_000, idleMaxMs: 24_000, maxBlockRange: 10_000, confirmations: 3, overlapBlocks: 12 },
-    base: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 10, overlapBlocks: 30 },
-    robinhood: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 40, overlapBlocks: 240 },
-    hyperevm: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 2, overlapBlocks: 60 },
-    tempo: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 2, overlapBlocks: 120 },
-    solana: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 0, confirmations: 0, overlapBlocks: 0 },
+    ethereum: { pollIntervalMs: 12_000, idleMaxMs: 24_000, maxBlockRange: 10_000, confirmations: 3, overlapBlocks: 12, dailyCuBudget: 750_000 },
+    base: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 10, overlapBlocks: 30, dailyCuBudget: 4_000_000 },
+    robinhood: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 40, overlapBlocks: 240, dailyCuBudget: 4_000_000 },
+    hyperevm: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 2, overlapBlocks: 60, dailyCuBudget: 4_000_000 },
+    tempo: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 2, overlapBlocks: 120, dailyCuBudget: 4_000_000 },
+    solana: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 0, confirmations: 0, overlapBlocks: 0, dailyCuBudget: 5_000_000 },
   },
 };
 
@@ -109,6 +118,7 @@ export function chainProfile(network: IndexedNetwork, env: Env = process.env): C
     maxBlockRange: positive(env, `${p}MAX_BLOCK_RANGE`, base.maxBlockRange),
     confirmations: positive(env, `${p}CONFIRMATIONS`, base.confirmations),
     overlapBlocks: positive(env, `${p}OVERLAP_BLOCKS`, base.overlapBlocks),
+    dailyCuBudget: positive(env, `${p}DAILY_CU_BUDGET`, base.dailyCuBudget),
   };
 }
 
@@ -130,7 +140,7 @@ export function describeProfiles(env: Env = process.env): string[] {
   const lines = (Object.keys(NETWORK_FAMILY) as IndexedNetwork[]).map((n) => {
     const p = chainProfile(n, env);
     const evm = n === "solana-devnet" ? "commitment finalized" : `range ${p.maxBlockRange}, confirmations ${p.confirmations}, overlap ${p.overlapBlocks}`;
-    return `profile ${profileName(env)} — ${n}: poll ${s(p.pollIntervalMs)}, idle backoff up to ${s(p.idleMaxMs)}, ${evm}`;
+    return `profile ${profileName(env)} — ${n}: poll ${s(p.pollIntervalMs)}, idle backoff up to ${s(p.idleMaxMs)}, ${evm}, ${p.dailyCuBudget > 0 ? `CU budget ${p.dailyCuBudget}/day` : "CU budget off"}`;
   });
   const set = [...SOURCE_OVERRIDES, ...Object.keys(env).filter((k) => k.startsWith("PROFILE_"))].filter((k) => env[k] !== undefined && env[k] !== "");
   for (const k of [...new Set(set)].sort()) lines.push(`profile override: ${k}=${env[k]} (overrides the ${profileName(env)} profile for its source)`);

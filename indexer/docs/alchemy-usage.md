@@ -254,3 +254,36 @@ HyperEVM source is off, so on Alchemy this changes nothing. F1 counts them separ
   mid-range, a lagging node with and without overlap, a reorg (moved and dropped logs), idle
   backoff then a burst through the chain loop, a refused range split to the provider's stated
   limit with no gap, Solana pagination with `until` across pages and a restart.
+- **Health**: `GET /health` reports the reorg counters per EVM chain (`reorgs`, `missing`,
+  `lastReorg`), next to the CU budgets (E).
+
+## E. Daily CU budget per chain (`cu-budget.ts`)
+
+- **What is counted**: every JSON-RPC request, before it is sent, at the price in the table
+  above, on all three transports: the ethers providers (`FetchRequest.preflightFunc`, so a
+  batch body is charged per method), the `@solana/web3.js` connections (their `fetch` option)
+  and the Exchange JSON-RPC (wrapper). One meter per chain per process, shared by the Register
+  sources, the Exchange source and the API's head reader of that chain.
+- **Thresholds**: 80% logs one warning; 100% pauses the chain. Its loop (`runChainLoop`, or the
+  Exchange `run`) stops ticking and sleeps in steps of at most 10 minutes until the next UTC
+  day. A request issued anyway throws `BudgetPausedError` without reaching the network. That
+  error is never retried as a rate limit, and it never shrinks the `eth_getLogs` range. The
+  other chains are unaffected. At 00:00 UTC the counter resets and polling resumes.
+- **Defaults** (profile `dailyCuBudget`, override `PROFILE_<FAMILY>_DAILY_CU_BUDGET`, 0 = off):
+  sized from F2, several times the expected spend, so only a runaway stops a chain.
+- **Health**: `/health` returns `budgets` (per chain: day, budget, used, percent, paused,
+  resumesAt, calls, CU and calls per method) and `reorgs`. It always answers 200: a failing
+  health check would make Railway restart the replica, which would reset the counters.
+- **Limits, deliberate**: the counter is in memory. A restart starts the day at zero, so a crash
+  loop can spend up to one budget per restart, and each replica counts only its own requests
+  (the Register loops run on every replica, the Exchange only on the lease holder). The
+  dashboard stays the authority for the team total. Persisting the counter would need a
+  table (a migration) and cross-replica coordination for a guard that, at the defaults, sits
+  well above the expected spend. The counter also counts requests to a non-Alchemy URL at
+  Alchemy's price, which only makes the guard stricter there.
+- **Tests** (`test/cu-budget.test.ts`): CU per method and batch parsing; the warning at 80%, once;
+  the pause at 100% and the request that is never sent; one chain paused while another keeps
+  ticking through the real chain loop; resuming at 00:00 UTC with an injected clock;
+  `withBackoff` and `fetchAdaptive` not retrying or shrinking on a spent budget; the ethers,
+  web3.js and Exchange JSON-RPC wiring against a local mock server; the `/health` fields, and
+  `/health` staying 200 when the extra fields fail.

@@ -7,6 +7,7 @@ import {
   type ConcurrencyController,
 } from "./chunking";
 import { isRateLimit } from "./rate-limit";
+import { isBudgetPaused } from "./cu-budget";
 
 /**
  * Parallel eth_getLogs for the Register's own EVM sources, for nodes that are
@@ -80,8 +81,8 @@ export async function scanParallel<T>(o: ScanOptions<T>): Promise<ScanResult> {
       ranges++;
       stalls = 0;
     }
-    // An unreachable node anywhere in the round ends the cycle (the prefix is already saved).
-    const unreachable = settled.find((s) => s.status === "rejected" && isUnreachable(s.reason));
+    // An unreachable node or a spent CU budget anywhere in the round ends the cycle (the prefix is already saved).
+    const unreachable = settled.find((s) => s.status === "rejected" && (isUnreachable(s.reason) || isBudgetPaused(s.reason)));
     if (unreachable && unreachable.status === "rejected") throw unreachable.reason;
 
     if (!failure) {

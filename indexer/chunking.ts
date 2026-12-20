@@ -1,4 +1,5 @@
 import { isRateLimit } from "./rate-limit";
+import { isBudgetPaused } from "./cu-budget";
 
 /**
  * Adaptive eth_getLogs ranges, shared by the Exchange EVM sources and the
@@ -215,7 +216,8 @@ export async function fetchAdaptive<T>(
       return { to, result };
     } catch (error) {
       const span = to - from + 1;
-      if (isRateLimit(error) || isUnreachable(error) || span <= opts.controller.min) throw error;
+      // A spent CU budget is not the range's fault: up at once, the chunk size untouched.
+      if (isBudgetPaused(error) || isRateLimit(error) || isUnreachable(error) || span <= opts.controller.min) throw error;
       const next = opts.controller.refused(span, providerRangeLimit(error), isTimeout(error));
       const reason = (error as { shortMessage?: string }).shortMessage ?? (error as Error).message;
       console.warn(

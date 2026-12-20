@@ -9,7 +9,9 @@ import type { ExchangeDbClient, StoredSettlement } from "./exchange-db";
  *   GET /v1/settlements?network=&wallet=&limit=&cursor=   newest first, keyset pagination; wallet = buyer or seller
  *   GET /v1/settlements/{network}/{tx}            every settlement of one transaction
  *   GET /v1/networks                              per network: configured, contract, last synced block/slot, chain head and lag
- *   GET /health
+ *   GET /health                                   always 200 (a failing health check would restart the
+ *                                                 replica and reset its CU counters): the network profile,
+ *                                                 per-chain CU budget and reorg counters of this replica
  *
  * CORS: only the origins in API_CORS_ORIGINS get Access-Control-Allow-Origin
  * (the data is public; CORS only decides which sites' scripts may read it).
@@ -23,6 +25,8 @@ type Deps = {
   db: Pick<ExchangeDbClient, "listSettlements" | "settlementsOfTx" | "readCursors">;
   /** Chain head of a network (the block/slot the indexer scans up to), or null if unknown. Optional: without it head and lag are null. */
   head?: (network: ExchangeNetwork) => Promise<number | null>;
+  /** Extra /health fields (CU budgets, reorg counters). Must not throw or carry an RPC URL. */
+  health?: () => Record<string, unknown>;
 };
 
 const EVM_TX = /^0x[0-9a-fA-F]{64}$/;
@@ -121,7 +125,15 @@ export function createApiHandler(deps: Deps) {
     const parts = url.pathname.split("/").filter(Boolean);
 
     try {
-      if (url.pathname === "/health") return respond(200, { ok: true }, origin);
+      if (url.pathname === "/health") {
+        let extra: Record<string, unknown> = {};
+        try {
+          extra = deps.health?.() ?? {};
+        } catch (error) {
+          console.error("[api] health fields failed:", (error as Error).message);
+        }
+        return respond(200, { ok: true, ...extra }, origin);
+      }
 
       if (parts[0] === "v1" && parts[1] === "networks" && parts.length === 2) {
         const sources = deps.cfg.sources;

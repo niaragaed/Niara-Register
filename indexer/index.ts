@@ -16,9 +16,11 @@ import { startExchangeIndexer } from "./exchange";
 import { startApiServer } from "./exchange-api";
 import { createHeadReader } from "./exchange-head";
 import { logRpcSources, redactRpcUrl } from "./rpc-sources";
-import { chainProfile, describeProfiles, type IndexedNetwork } from "./profiles";
+import { chainProfile, describeProfiles, profileName, type IndexedNetwork } from "./profiles";
 import { createSharedEvmRpc, type SharedEvmRpc } from "./chain-rpc";
 import { createChainTick, runChainLoop, type ChainParticipant } from "./chain-loop";
+import { createBudgetRegistry, meteredFetch, meteredJsonRpc, rpcMethods } from "./cu-budget";
+import { createJsonRpc } from "./exchange-rpc";
 
 // Entry point: wires the core (indexer.ts) to the real dependencies (Alchemy
 // RPC, Supabase, the real clock) and runs the loop.
@@ -31,11 +33,21 @@ import { createChainTick, runChainLoop, type ChainParticipant } from "./chain-lo
 const providers = new Map<string, ethers.JsonRpcProvider>();
 const sharedRpcs = new Map<string, SharedEvmRpc>();
 
+// Daily CU budget per chain (cu-budget.ts): every request is charged before it
+// is sent, on the EVM providers (preflightFunc), the Solana connections
+// (fetch) and the Exchange's JSON-RPC.
+const budgets = createBudgetRegistry((network) => chainProfile(network as IndexedNetwork).dailyCuBudget);
+
 function evmProvider(network: string, rpcUrl: string, chainId: number): ethers.JsonRpcProvider {
   let p = providers.get(network);
   if (!p) {
     const request = new ethers.FetchRequest(rpcUrl);
     request.retryFunc = async () => false;
+    const meter = budgets.meter(network);
+    request.preflightFunc = async (req) => {
+      meter.charge(rpcMethods(req.body));
+      return req;
+    };
     p = new ethers.JsonRpcProvider(request, chainId, { staticNetwork: true });
     providers.set(network, p);
   }
@@ -82,6 +94,7 @@ const solanaIndexer = config.solana.enabled
       rpc: new Connection(config.solana.rpcUrl, {
         commitment: "finalized",
         disableRetryOnRateLimit: true,
+        fetch: meteredFetch(budgets.meter("solana-devnet")),
       }) as unknown as Parameters<typeof createSolanaIndexer>[0]["rpc"],
       db,
       programId: config.solana.programId,
@@ -97,6 +110,7 @@ const pmesSolanaIndexer = config.pmesSolana.enabled
       rpc: new Connection(config.solana.rpcUrl, {
         commitment: "finalized",
         disableRetryOnRateLimit: true,
+        fetch: meteredFetch(budgets.meter("solana-devnet")),
       }) as unknown as Parameters<typeof createPmesSolanaIndexer>[0]["rpc"],
       db,
       programId: config.pmesSolana.programId,
@@ -167,6 +181,7 @@ const solanaV2Indexer = config.v2.solana.enabled
       rpc: new Connection(config.solana.rpcUrl, {
         commitment: "finalized",
         disableRetryOnRateLimit: true,
+        fetch: meteredFetch(budgets.meter("solana-devnet")),
       }) as unknown as Parameters<typeof createSolanaV2Indexer>[0]["rpc"],
       db,
       programId: config.solana.programId,
@@ -208,7 +223,7 @@ function startChainLoops(): void {
     console.log(
       `[indexer] ${network}: one loop for ${chain.participants.map((p) => p.label).join(", ")} — poll ${schedule.pollIntervalMs / 1000}s, idle backoff up to ${schedule.idleMaxMs / 1000}s`,
     );
-    void runChainLoop(schedule, tick, sleep);
+    void runChainLoop(schedule, tick, sleep, undefined, budgets.meter(network));
   }
 }
 
@@ -451,10 +466,31 @@ const exchange = startExchangeIndexer({
   backoff: config.backoff,
   sleep,
   dryRun: config.dryRun,
+  budgets,
 });
 
 // Public read API (exchange-api.ts), on every replica. EXCHANGE_API_DISABLED=1 turns it off.
-if (exchangeConfig.api.enabled && !config.dryRun) startApiServer({ cfg: exchangeConfig, db: exchangeDb, head: createHeadReader(exchangeConfig) });
+// /health carries this replica's CU budgets and reorg counters.
+if (exchangeConfig.api.enabled && !config.dryRun) {
+  startApiServer({
+    cfg: exchangeConfig,
+    db: exchangeDb,
+    head: createHeadReader(exchangeConfig, {
+      rpcFor: (url, network) => meteredJsonRpc(budgets.meter(network), createJsonRpc(url, { timeoutMs: 4_000 })),
+    }),
+    health: () => ({
+      profile: profileName(),
+      budgets: budgets.snapshots(),
+      reorgs: [...sharedRpcs].map(([network, rpc]) => ({
+        network,
+        overlapBlocks: rpc.overlapBlocks,
+        reorgs: rpc.stats.reorgs,
+        missing: rpc.stats.missing,
+        lastReorg: rpc.stats.lastReorg,
+      })),
+    }),
+  });
+}
 
 /** Frees the exchange lease (at most 5 s), then exits. */
 async function shutdown(signal: string): Promise<void> {

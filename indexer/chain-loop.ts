@@ -1,5 +1,6 @@
 import type { SharedEvmRpc } from "./chain-rpc";
 import { createAdaptivePoll } from "./profiles";
+import { isBudgetPaused, waitIfPaused, type CuMeter } from "./cu-budget";
 
 /**
  * One loop per chain: every Register source on the chain runs in the same
@@ -55,7 +56,7 @@ export function createChainTick(deps: {
       await prefetch();
     } catch (error) {
       // The sources then fetch their own ranges (and classify the error themselves).
-      console.warn(`[indexer] ${network}: shared head/getLogs failed (${(error as Error).message ?? error}); each source reads its own range this tick`);
+      if (!isBudgetPaused(error)) console.warn(`[indexer] ${network}: shared head/getLogs failed (${(error as Error).message ?? error}); each source reads its own range this tick`);
     }
     let found = 0;
     let upToDate = true;
@@ -67,22 +68,29 @@ export function createChainTick(deps: {
         upToDate &&= r.upToDate;
         if (!r.failed) ok++;
       } catch (error) {
-        console.error(`[indexer] ${p.label}: cycle error, retrying in the next tick:`, error);
+        if (isBudgetPaused(error)) console.warn(`[indexer] ${p.label}: ${(error as Error).message}`);
+        else console.error(`[indexer] ${p.label}: cycle error, retrying in the next tick:`, error);
       }
     }
     return { found, upToDate, failed: participants.length > 0 && ok === 0 };
   };
 }
 
-/** Runs a chain's tick forever on its adaptive schedule. Never throws. */
+/**
+ * Runs a chain's tick forever on its adaptive schedule. Never throws. While the
+ * chain's CU budget is spent (cu-budget.ts) it does not tick at all, and
+ * resumes on the next UTC day.
+ */
 export async function runChainLoop(
   schedule: { pollIntervalMs: number; idleMaxMs: number },
   tick: () => Promise<TickResult>,
   sleep: (ms: number) => Promise<void>,
   shouldStop: () => boolean = () => false,
+  meter?: CuMeter,
 ): Promise<void> {
   const poll = createAdaptivePoll(schedule);
   while (!shouldStop()) {
+    if (await waitIfPaused(meter, sleep)) continue;
     const wait = poll.next(await tick());
     if (wait > 0) await sleep(wait);
   }

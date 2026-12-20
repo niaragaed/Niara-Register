@@ -14,7 +14,7 @@ import { createJsonRpc, type JsonRpc } from "./exchange-rpc";
  */
 export function createHeadReader(
   cfg: ExchangeConfig,
-  options: { ttlMs?: number; timeoutMs?: number; now?: () => number; rpcFor?: (url: string) => JsonRpc } = {},
+  options: { ttlMs?: number; timeoutMs?: number; now?: () => number; rpcFor?: (url: string, network: ExchangeNetwork) => JsonRpc } = {},
 ): (network: ExchangeNetwork) => Promise<number | null> {
   const ttlMs = options.ttlMs ?? 30_000;
   const now = options.now ?? Date.now;
@@ -25,7 +25,7 @@ export function createHeadReader(
   async function fetchHead(network: ExchangeNetwork): Promise<number | null> {
     const s = cfg.sources.find((x) => x.network === network);
     if (!s || !cfg.indexerEnabled || !s.enabled || s.missing.length > 0) return null;
-    const rpc = rpcFor(s.rpcUrl);
+    const rpc = rpcFor(s.rpcUrl, network);
     if (s.kind === "solana") return Number(await rpc<number>("getSlot", [{ commitment: "finalized" }]));
     return readSafeHead(s, rpc);
   }

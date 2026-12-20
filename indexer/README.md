@@ -42,7 +42,18 @@ Rate limits (HTTP 429 / "compute units per second"): ethers' silent retry is tur
 
 **No missed and no duplicated events.** Each EVM chain keeps its profile's confirmations behind the head. Every `eth_getLogs` also re-reads the overlap (about a minute of blocks) below its start, in the same call: a log that a lagging node left out of an earlier response is read and written then, and logs already delivered are not handed back. Logs seen in those blocks are remembered with their block hash, so a later read that puts one in another block is a reorg below the cursor: `[indexer] <network>: REORG below the cursor at block N … (transactions)`, also counted per chain. A remembered log that is simply absent is logged as "not returned again". Rows are never deleted automatically: every write is insert-or-ignore on a stable key (`(rede, hash_sha256)`, `(tx_hash, log_index)`, `(rede, hash_registro, versao_contrato, assinante_endereco)`, `(rede, tx_hash, log_index)`), so a re-read never duplicates. A reorg that re-includes a transaction with another log index would add a second row to the SMEs ledger or the transferable-record events. The confirmation depth makes that unlikely, and the alert names the transaction to check.
 
-Cost projection and the reasoning behind the values: [`docs/alchemy-usage.md`](docs/alchemy-usage.md). Overrides, highest first: a source's own existing variable (`POLL_INTERVAL_MS`, `BLOCK_RANGE_CHUNK`, `<PREFIX>_POLL_INTERVAL_MS`, `<PREFIX>_BLOCK_RANGE_CHUNK`, `<PREFIX>_CONFIRMACOES`, `SOLANA_POLL_INTERVAL_MS`, `EXCHANGE_…_POLL_INTERVAL_MS`, `EXCHANGE_…_MAX_BLOCK_RANGE`), then `PROFILE_<FAMILY>_POLL_MS`, `PROFILE_<FAMILY>_IDLE_MAX_MS`, `PROFILE_<FAMILY>_MAX_BLOCK_RANGE`, `PROFILE_<FAMILY>_CONFIRMATIONS`, `PROFILE_<FAMILY>_OVERLAP_BLOCKS` (family in capitals: `ETHEREUM`, `BASE`, `ROBINHOOD`, `HYPEREVM`, `TEMPO`, `SOLANA`). Startup prints one `[indexer] profile …` line per network and one `profile override: …` line for every override that is set: **unset a stale one** (e.g. `HYPEREVM_BLOCK_RANGE_CHUNK=10`, `BLOCK_RANGE_CHUNK=10`) or it keeps the old cost.
+Cost projection and the reasoning behind the values: [`docs/alchemy-usage.md`](docs/alchemy-usage.md). Overrides, highest first: a source's own existing variable (`POLL_INTERVAL_MS`, `BLOCK_RANGE_CHUNK`, `<PREFIX>_POLL_INTERVAL_MS`, `<PREFIX>_BLOCK_RANGE_CHUNK`, `<PREFIX>_CONFIRMACOES`, `SOLANA_POLL_INTERVAL_MS`, `EXCHANGE_…_POLL_INTERVAL_MS`, `EXCHANGE_…_MAX_BLOCK_RANGE`), then `PROFILE_<FAMILY>_POLL_MS`, `PROFILE_<FAMILY>_IDLE_MAX_MS`, `PROFILE_<FAMILY>_MAX_BLOCK_RANGE`, `PROFILE_<FAMILY>_CONFIRMATIONS`, `PROFILE_<FAMILY>_OVERLAP_BLOCKS`, `PROFILE_<FAMILY>_DAILY_CU_BUDGET` (family in capitals: `ETHEREUM`, `BASE`, `ROBINHOOD`, `HYPEREVM`, `TEMPO`, `SOLANA`). Startup prints one `[indexer] profile …` line per network and one `profile override: …` line for every override that is set: **unset a stale one** (e.g. `HYPEREVM_BLOCK_RANGE_CHUNK=10`, `BLOCK_RANGE_CHUNK=10`) or it keeps the old cost.
+
+### Daily CU budget per chain (`cu-budget.ts`)
+
+Every JSON-RPC request is charged **before it is sent**, at Alchemy's price for its method (`eth_getLogs` 60, `eth_getBlockByNumber` 20, `eth_blockNumber` 10, `eth_call` 26, `getSignaturesForAddress` 40, `getTransaction` 40, `getSlot` 20, `getAccountInfo` 10; a method missing from the table counts 26, with one warning). One meter per chain, shared by every source on it in the process (Register, Exchange settlements, the API's head reader). At 80% of the day's budget: `[budget] <network>: N of B CU spent today (80%)`. At 100%: `[budget] <network>: daily CU budget reached … polling paused until <next UTC midnight>`; that chain's loops stop ticking and any request still issued fails without reaching the network. **Other chains keep polling.** At 00:00 UTC: `[budget] <network>: new UTC day …, polling resumed`.
+
+| Profile | Budget per chain per UTC day |
+|---|---|
+| `testnet` | 100,000 CU on each EVM chain, 150,000 on Solana |
+| `mainnet` | 750,000 on Ethereum, 4,000,000 on Base, Robinhood, HyperEVM and Tempo, 5,000,000 on Solana |
+
+Override with `PROFILE_<FAMILY>_DAILY_CU_BUDGET` (`0` turns the guard off; the CU are still counted). The counter lives in memory: a restart starts the day at zero, and with several replicas each one counts its own requests. `GET /health` shows the counters of the replica that answers (below).
 
 ## Additional EVM networks (`evm-signatures.ts`)
 
@@ -148,7 +159,7 @@ The same process serves a read-only HTTP API on `PORT` (Railway sets it once the
 | `GET /v1/settlements?network=&wallet=&limit=&cursor=` | `{ items, nextCursor }`, newest first (block time, then id). `network` is a slug, `wallet` an EVM address (any hex case) or a Solana public key: only settlements where it is the buyer or the seller (400 if it is neither format), `limit` 1–100 (default 50), `cursor` the previous page's `nextCursor` (opaque). |
 | `GET /v1/settlements/{network}/{tx}` | `{ network, txHash, indexed, items }`: every settlement of that transaction; **404** with `indexed: false` when it is not indexed (yet). |
 | `GET /v1/networks` | per network: `indexed` (configured and on), `contract`, `unit` (`block`/`slot`), `lastSynced`, `syncedAt`, `head` (the finalized block/slot the indexer scans up to, read from the RPC and cached 30 s; `null` if unknown) and `lag` (`head − lastSynced`, `null` if either is unknown). |
-| `GET /health` | `{ ok: true }` |
+| `GET /health` | Always 200 (a failing check would restart the replica and reset its counters): `{ ok: true, profile, budgets, reorgs }`. `budgets`: per chain `network`, `day` (UTC), `budget`, `used`, `percent`, `paused`, `resumesAt`, `calls` and `byMethod` (`{ calls, cu }` per method). `reorgs`: per EVM chain `overlapBlocks`, `reorgs`, `missing` (logs not returned again) and `lastReorg` (`{ at, block, transactions }` or `null`). The counters are this replica's. |
 
 Amounts are integers in base units, as strings (`baseQuantity`, `notional`, `fee`, `cashback`, `sellerReceives`), plus `lots` and `price` as above and the asset / payment token with `symbol` and `decimals`. CORS allows only the origins in `API_CORS_ORIGINS` (comma-separated; default `https://register.niaraglobal.com,https://niara-register.vercel.app`). GET and OPTIONS only, no credentials. `EXCHANGE_API_DISABLED=1` turns it off.
 
@@ -194,6 +205,8 @@ Each source reads exactly one variable for its RPC. At startup the indexer print
 ## Tests
 
 `npm test` runs every file in `test/` listed in `package.json`. **No test calls an RPC**: every chain is a mock.
+
+- **`cu-budget.test.ts`** tests the daily CU budget with an injected clock: CU per method, the 80% warning, the pause at 100% (a paused request never reaches the network), only that chain pausing, resuming on the next UTC day, the wiring into ethers, `@solana/web3.js` and the Exchange JSON-RPC (against a local mock server on 127.0.0.1), and the `/health` fields.
 
 - **`solana.test.ts`** tests event decoding and attribution offline (an event forged by another program is ignored), and, only with `SOLANA_TEST_NETWORK=1` and `SOLANA_RPC_URL` set, one cycle against devnet with an in-memory database.
 - **`evm-signatures.test.ts`** tests the additional EVM networks' loop with an in-memory RPC and database: chunks, the confirmation margin, the address filter and resuming after an error.
