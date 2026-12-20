@@ -3,13 +3,15 @@ import type { ExchangeDb, SettlementRow } from "./exchange-db";
 import { decodeSolanaMint, decodeSolanaSettlements, lotsAndPrice, type RawSolanaTransaction } from "./exchange-decode";
 import type { JsonRpc } from "./exchange-rpc";
 import { withBackoff, type BackoffOptions } from "./rate-limit";
+import { listNewSignatures, type SignatureInfo } from "./solana-cursor";
 
 /**
  * Solana devnet Exchange settlement source: the niara_exchange program.
  *
  * Commitment "finalized" everywhere. Each cycle:
  * 1. Reads the finalized slot S (before listing, so the list covers it).
- * 2. getSignaturesForAddress(program), newest to oldest, back to the cursor.
+ * 2. getSignaturesForAddress(program), newest to oldest, back to the cursor,
+ *    with `until` = the newest signature already processed (solana-cursor.ts).
  * 3. Oldest to newest, reads each successful transaction (encoding "json")
  *    and decodes the `Settled` events from its inner instructions
  *    (exchange-decode.ts). The cursor is saved each time a slot is complete.
@@ -19,10 +21,7 @@ import { withBackoff, type BackoffOptions } from "./rate-limit";
  *    unchanged.
  */
 
-const PAGE_SIZE = 1000;
 const SLOT_MARGIN = 150;
-
-type SignatureInfo = { signature: string; slot: number; err: unknown };
 
 export function createSolanaSettlementSource(deps: {
   cfg: SolanaExchangeConfig;
@@ -36,36 +35,19 @@ export function createSolanaSettlementSource(deps: {
   const net = <T,>(fn: () => Promise<T>, context: string) => withBackoff(fn, `exchange solana-devnet: ${context}`, options);
 
   let cursor = 0;
+  let lastSignature: string | null = null;
   const mints = new Map<string, { symbol: string | null; decimals: number }>();
 
   async function start(): Promise<void> {
     cursor = await db.readCursor(cfg.source, cfg.startSlot - 1);
+    lastSignature = (await db.readLastSignature?.(cfg.source)) ?? null;
   }
 
-  async function newSignatures(): Promise<SignatureInfo[]> {
-    const found: SignatureInfo[] = [];
-    let before: string | undefined;
-    for (;;) {
-      const page = await net(
-        () =>
-          rpc<SignatureInfo[]>("getSignaturesForAddress", [
-            cfg.programId,
-            { limit: PAGE_SIZE, commitment: "finalized", ...(before ? { before } : {}) },
-          ]),
-        "getSignaturesForAddress",
-      );
-      let reached = false;
-      for (const s of page) {
-        if (s.slot <= cursor) {
-          reached = true;
-          break;
-        }
-        found.push(s);
-      }
-      if (reached || page.length < PAGE_SIZE) break;
-      before = page[page.length - 1].signature;
-    }
-    return found.reverse();
+  function newSignatures(): Promise<SignatureInfo[]> {
+    return listNewSignatures(
+      (o) => net(() => rpc<SignatureInfo[]>("getSignaturesForAddress", [cfg.programId, { ...o, commitment: "finalized" }]), "getSignaturesForAddress"),
+      { slot: cursor, lastSignature },
+    );
   }
 
   async function mint(address: string) {
@@ -143,8 +125,9 @@ export function createSolanaSettlementSource(deps: {
       }
       const slotDone = i === found.length - 1 || found[i + 1].slot > s.slot;
       if (slotDone && s.slot > cursor) {
-        await db.saveCursor(cfg.source, s.slot);
+        await db.saveCursor(cfg.source, s.slot, s.signature);
         cursor = s.slot;
+        lastSignature = s.signature;
       }
     }
     const quiet = finalizedSlot - SLOT_MARGIN;

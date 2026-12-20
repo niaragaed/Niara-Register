@@ -527,6 +527,19 @@ export function createIndexer(deps: {
     return { upToDate: upToDate(), failed, normalBatchFailed, found };
   }
 
+  /**
+   * The normal batch's next eth_getLogs for `head` (chain-loop.ts prefetches
+   * it together with the other sources on Sepolia), or null when up to date.
+   */
+  function plan(head: number): { from: number; to: number; addresses: string[] } | null {
+    const tip = head - (cfg.confirmations ?? 0);
+    const front = leader();
+    if (tip <= front) return null;
+    const addresses = [...new Set(SOURCES.filter((s) => checkpoints[s] === front).flatMap(sourceAddresses))];
+    if (addresses.length === 0) return null;
+    return { from: front + 1, to: Math.min(front + cfg.blockRangeChunk, tip), addresses };
+  }
+
   async function start(): Promise<void> {
     for (const o of await db.loadOfferings()) offerings.set(o.address, o);
     checkpoints.pmes = await db.readCheckpoint(SOURCE_PMES, cfg.startBlock);
@@ -534,5 +547,5 @@ export function createIndexer(deps: {
     checkpoints.orquestrador = await db.readCheckpoint(SOURCE_ORCHESTRATOR, cfg.startBlockOrchestrator - 1);
   }
 
-  return { start, cycle, offerings, checkpoints };
+  return { start, cycle, plan, offerings, checkpoints };
 }

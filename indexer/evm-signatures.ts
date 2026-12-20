@@ -155,9 +155,17 @@ export function createEvmSignatureIndexer(deps: {
     return { saved, upToDate: checkpoint >= tip };
   }
 
+  /** The next eth_getLogs this source would send for `head` (chain-loop.ts prefetches it), or null. */
+  function plan(head: number): { from: number; to: number; addresses: string[] } | null {
+    const tip = head - deps.confirmations;
+    if (checkpoint >= tip) return null;
+    return { from: checkpoint + 1, to: Math.min(checkpoint + controller.size, tip), addresses: [address] };
+  }
+
   return {
     start,
     cycle,
+    plan,
     get checkpoint() {
       return checkpoint;
     },

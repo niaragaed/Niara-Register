@@ -19,9 +19,11 @@ The list of Sepolia offerings comes from the database (`registro_ofertas`, migra
 
 Each event becomes a row in `registro_transacoes` (SMEs ledger) or `registro_assinaturas` (document ledger). Writes are idempotent per `(tx_hash, log_index)`, or per `(network, hash_sha256)` for documents, so the worker can stop and restart without duplicating or losing anything.
 
-### RPC usage (Sepolia)
+### RPC usage: one loop per chain (`chain-loop.ts`, `chain-rpc.ts`)
 
-In normal operation, the three Sepolia sources are at the same block, and each cycle makes **one** `eth_getLogs` call covering every address. Events are split by address, and the three checkpoints are saved together.
+Every Register source on a chain runs in the same tick, on the chain's [network profile](#network-profiles-profilests) schedule: on Sepolia the v1 batch and `sepolia-v2`; on each other EVM network `<network>-assinaturas` and `<network>-v2`; on Solana `solana`, `solana-v2` and `pmes-solana`. On an EVM chain a tick reads the head **once** (`eth_blockNumber`) and sends **one** `eth_getLogs` over every source's addresses and the union of their next ranges; each source then runs its own cycle, served from that response, and saves its own checkpoint. When the sources' ranges do not fit in one request (one source far behind), each catches up with its own calls until they line up again. A source that throws is logged and skipped for that tick; it never stops the others. The Exchange settlement sources keep their own loops (single-instance lease, `finalized` head), on the same profile schedule.
+
+Inside the v1 batch, the three Sepolia sources are normally at the same block and move together. Events are split by address, and the three checkpoints are saved together.
 
 A source that is behind (the orchestrator's initial scan, or a backfill) is caught up in separate calls, **after** each cycle's normal batch: at most `CHUNKS_ATRASO_POR_CICLO` calls, spaced by `ATRASO_INTERVALO_MS`. An error during catch-up does not affect the normal batch. New events keep coming in every cycle, and catch-up resumes from the saved point on the next cycle.
 
@@ -63,9 +65,9 @@ Per-network variables, prefixed with `BASE_`, `ROBINHOOD_`, `HYPEREVM_` or `TEMP
 
 ## Solana sources (`solana.ts` and `pmes-solana.ts`)
 
-Each Solana source has its own loop, in parallel with the EVM sources. An error or a slow response from one RPC never delays another, and an error on Solana never brings the process down. Every poll interval:
+The Solana sources share the Solana chain loop, in parallel with the EVM chains, one after the other in each tick. An error in one source never stops the others or another chain, and an error on Solana never brings the process down. Each tick, per source:
 
-1. `getSignaturesForAddress(program)` (commitment `finalized`), back to the checkpoint slot.
+1. `getSignaturesForAddress(program)` (commitment `finalized`, pages of 1,000) with `until` = the newest signature already processed (`solana-cursor.ts`), so an idle poll returns an empty page; the checkpoint slot stays the stop condition. The signature is stored in `registro_checkpoints.ultima_assinatura` (`supabase/migrations_017_checkpoint_last_signature.sql`); until that migration runs, the sources log one line and poll without `until`, as before.
 2. For each successful transaction, it extracts the program's events from the logs, **only** when the `Program data:` line was emitted inside our own program's frame (tracked through the `invoke` stack). Another program cannot forge a ledger row by citing our address.
 3. **Documents (`solana-assinaturas`):** it checks the event against the PDA account `["assinatura", hash]` and writes what is **in the account** to `registro_assinaturas`, with `rede = 'solana-devnet'`, the `slot`, `bloco = null` and the hash as `0x…` (the same format as Sepolia).
    **SMEs (`pmes-solana`):** it decodes the offering events (`OfertaCriada`, `Aporte`, `OfertaEncerrada`, `OfertaCancelada`, `CotasResgatadas`, `RecursosLiberados`, `Reembolso`) and writes them to the same SMEs ledger (`registro_transacoes`, source `pmes`, `rede = 'solana-devnet'`). Offerings go to `registro_ofertas`, numbered separately per network. Amounts use the same format as Sepolia: MockBRL with 6 decimals, whole shares, base58 addresses.
@@ -125,7 +127,7 @@ RPC URLs are Railway secrets (they may carry a provider key).
 
 **EVM scan.** One `eth_getLogs` per range over both addresses with topic0 `Settled` OR `FeeRecorded`. Each `Settled` is paired with the first later `FeeRecorded` of the same transaction, from the configured distributor, with the same asset, payment token and fee (`settle` reverts unless `recordFee` succeeds when the fee is above zero). A `Settled` with a fee and no such `FeeRecorded` stops that network with an error instead of storing a guessed cashback. When an RPC refuses a range, the range is halved (down to one block) and grows back after five successes. Block time comes from the block; symbol and decimals from the token (`symbol()`, `decimals()`).
 
-**Solana scan.** `getSignaturesForAddress(program)` back to the cursor slot, then `getTransaction` (encoding `json`) for each successful transaction. The program emits `Settled` with `emit_cpi!`, so the event is an inner instruction of the program to itself (`EVENT_IX_TAG` + discriminator + Borsh fields) whose only account is the `__event_authority` PDA; only those are read, so a log line or another program cannot fake one. Symbol and decimals come from the mint (Token-2022 metadata extension).
+**Solana scan.** `getSignaturesForAddress(program)` back to the cursor slot (with `until` = the newest processed signature, migration 017), then `getTransaction` (encoding `json`) for each successful transaction. The program emits `Settled` with `emit_cpi!`, so the event is an inner instruction of the program to itself (`EVENT_IX_TAG` + discriminator + Borsh fields) whose only account is the `__event_authority` PDA; only those are read, so a log line or another program cannot fake one. Symbol and decimals come from the mint (Token-2022 metadata extension).
 
 **No taker side.** Neither chain records which order arrived last: EVM `settle(matchId, assetToken, paymentToken, buyer, seller, assetAmount, paymentAmount)` is called by the operator and `Settled` carries the same fields; the Solana `settle` instruction is signed only by the operator, its arguments are the match id, quantity and price, and buyer/seller are fixed account positions. The Register shows buyer and seller only, never a taker taken from the Exchange (contracts v2 list: emit the taker side in `Settled`).
 
@@ -253,7 +255,7 @@ Whichever option you choose, set the same variables as the `.env` file in the se
 
 ## Polling interval
 
-The network profile sets it (see [Network profiles](#network-profiles-profilests)). On testnet an idle chain is polled every 5 min, and a chain with activity every 30 s. Each EVM tick costs one `eth_blockNumber` and one `eth_getLogs` per loop, and each Solana tick one `getSignaturesForAddress` per program, so the interval sets the monthly Alchemy usage.
+The network profile sets it (see [Network profiles](#network-profiles-profilests)). On testnet an idle chain is polled every 5 min, and a chain with activity every 30 s. Each EVM tick costs one `eth_blockNumber` and one `eth_getLogs` per chain, and each Solana tick one `getSignaturesForAddress` per Solana source, so the interval sets the monthly Alchemy usage.
 
 ## Future extensions (out of scope for this version)
 

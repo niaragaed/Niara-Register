@@ -4,6 +4,7 @@ import { toTracked, type OfferingRow, type TrackedOffering } from "./offerings";
 import type { EventData } from "./events";
 import type { NewSolanaOffering, RegisteredSolanaOffering } from "./pmes-solana";
 import type { NewEtrEvent, NewSignatureV2 } from "./v2";
+import { isMissingColumn } from "./solana-cursor";
 
 // Client with the service role key: the indexer needs to write straight to
 // Postgres, bypassing any RLS that exists for the site's public client. Never
@@ -238,18 +239,52 @@ export async function readCheckpoint(source: string, fallback: number): Promise<
     : Number(data.ultimo_bloco);
 }
 
-/** Saves the checkpoint of several sources in a single write. */
-export async function saveCheckpoints(sources: string[], block: number): Promise<void> {
+/**
+ * Saves the checkpoint of several sources in a single write. Solana sources
+ * also pass the newest processed signature (registro_checkpoints.ultima_assinatura,
+ * migration 017); without that column it is left out and the slot is still saved.
+ */
+export async function saveCheckpoints(sources: string[], block: number, lastSignature?: string): Promise<void> {
   if (config.dryRun || sources.length === 0) return;
 
   const now = new Date().toISOString();
-  const { error } = await supabase
-    .from("registro_checkpoints")
-    .upsert(sources.map((fonte) => ({ fonte, ultimo_bloco: block, atualizado_em: now })));
+  const withSignature = lastSignature !== undefined && signatureColumn !== false;
+  const rows = (sig: boolean) =>
+    sources.map((fonte) => ({ fonte, ultimo_bloco: block, atualizado_em: now, ...(sig ? { ultima_assinatura: lastSignature } : {}) }));
+  let { error } = await supabase.from("registro_checkpoints").upsert(rows(withSignature));
+  if (error && withSignature && isMissingColumn(error, "ultima_assinatura")) {
+    noteMissingSignatureColumn();
+    ({ error } = await supabase.from("registro_checkpoints").upsert(rows(false)));
+  }
 
   if (error) {
     throw new Error(`Failed to save checkpoint (${sources.join(", ")}): ${error.message}`);
   }
+}
+
+/** null = not known yet; false = migration 017 not applied (logged once). */
+let signatureColumn: boolean | null = null;
+
+function noteMissingSignatureColumn(): void {
+  if (signatureColumn !== false) {
+    console.warn("[indexer] registro_checkpoints.ultima_assinatura missing (migration 017 not applied): Solana sources poll without `until`");
+  }
+  signatureColumn = false;
+}
+
+/** The newest processed Solana signature of a source, or null (none yet, or no migration 017). */
+export async function readLastSignature(source: string): Promise<string | null> {
+  if (signatureColumn === false) return null;
+  const { data, error } = await supabase.from("registro_checkpoints").select("ultima_assinatura").eq("fonte", source).maybeSingle();
+  if (error) {
+    if (isMissingColumn(error, "ultima_assinatura")) {
+      noteMissingSignatureColumn();
+      return null;
+    }
+    throw new Error(`Failed to read the last signature (${source}): ${error.message}`);
+  }
+  signatureColumn = true;
+  return (data?.ultima_assinatura as string | null | undefined) ?? null;
 }
 
 // ── PMEs offerings on Solana (registro_ofertas with rede = 'solana-devnet', migration 010) ──

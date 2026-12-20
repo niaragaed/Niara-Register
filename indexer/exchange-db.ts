@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { ExchangeNetwork } from "./exchange-config";
+import { isMissingColumn } from "./solana-cursor";
 
 /**
  * Register database access for the Exchange settlements
@@ -40,7 +41,9 @@ export type StoredSettlement = SettlementRow & { id: number; indexed_at: string 
 export type ExchangeDb = {
   saveSettlements(rows: SettlementRow[]): Promise<void>;
   readCursor(source: string, fallback: number): Promise<number>;
-  saveCursor(source: string, value: number): Promise<void>;
+  /** Solana also passes the newest processed signature (the next `until`, migration 017). */
+  saveCursor(source: string, value: number, lastSignature?: string): Promise<void>;
+  readLastSignature?(source: string): Promise<string | null>;
 };
 
 const SELECT_COLUMNS = [
@@ -88,12 +91,41 @@ export function createExchangeDb(supabase: SupabaseClient, opts: { dryRun?: bool
     return data?.ultimo_bloco == null ? fallback : Number(data.ultimo_bloco);
   }
 
-  async function saveCursor(source: string, value: number): Promise<void> {
+  /** null = not known yet; false = migration 017 not applied (logged once). */
+  let signatureColumn: boolean | null = null;
+  const noteMissing = () => {
+    if (signatureColumn !== false) console.warn("[exchange] registro_checkpoints.ultima_assinatura missing (migration 017 not applied): Solana polls without `until`");
+    signatureColumn = false;
+  };
+
+  /**
+   * The slot or block cursor, and for Solana the newest processed signature
+   * (kept as is when not given: a quiet-slot advance must not erase it).
+   */
+  async function saveCursor(source: string, value: number, lastSignature?: string): Promise<void> {
     if (opts.dryRun) return;
-    const { error } = await supabase
-      .from("registro_checkpoints")
-      .upsert({ fonte: source, ultimo_bloco: value, atualizado_em: new Date().toISOString() });
+    const withSignature = lastSignature !== undefined && signatureColumn !== false;
+    const row = (sig: boolean) => ({ fonte: source, ultimo_bloco: value, atualizado_em: new Date().toISOString(), ...(sig ? { ultima_assinatura: lastSignature } : {}) });
+    let { error } = await supabase.from("registro_checkpoints").upsert(row(withSignature));
+    if (error && withSignature && isMissingColumn(error, "ultima_assinatura")) {
+      noteMissing();
+      ({ error } = await supabase.from("registro_checkpoints").upsert(row(false)));
+    }
     if (error) throw new Error(`Failed to save cursor (${source}): ${error.message}`);
+  }
+
+  async function readLastSignature(source: string): Promise<string | null> {
+    if (signatureColumn === false) return null;
+    const { data, error } = await supabase.from("registro_checkpoints").select("ultima_assinatura").eq("fonte", source).maybeSingle();
+    if (error) {
+      if (isMissingColumn(error, "ultima_assinatura")) {
+        noteMissing();
+        return null;
+      }
+      throw new Error(`Failed to read the last signature (${source}): ${error.message}`);
+    }
+    signatureColumn = true;
+    return (data?.ultima_assinatura as string | null | undefined) ?? null;
   }
 
   // ── single-instance lease ──────────────────────────────────────────────────────
@@ -165,7 +197,7 @@ export function createExchangeDb(supabase: SupabaseClient, opts: { dryRun?: bool
     );
   }
 
-  return { saveSettlements, readCursor, saveCursor, tryLease, releaseLease, listSettlements, settlementsOfTx, readCursors };
+  return { saveSettlements, readCursor, saveCursor, readLastSignature, tryLease, releaseLease, listSettlements, settlementsOfTx, readCursors };
 }
 
 export type ExchangeDbClient = ReturnType<typeof createExchangeDb>;

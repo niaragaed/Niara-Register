@@ -198,3 +198,33 @@ from February 1. 10,000 fits both, and a refusal is still handled. The 5 min idl
 the F1 projection: it keeps the whole Register under 0.3M CU/day even with every chain on Alchemy.
 
 The `mainnet` profile (values in F1) is defined but not enabled anywhere.
+
+## C. Efficiency, whatever the profile
+
+1. **One `eth_getLogs` per chain per tick** (`chain-rpc.ts`, `chain-loop.ts`). The chain loop asks
+   every source for its next range (`plan(head)` in `indexer.ts`, `evm-signatures.ts`, `v2.ts`)
+   and sends one request over the union of the ranges and of every watched address: offerings,
+   RegistroAssinaturas, OfertaOrquestrador, SignatureRegistryV2/V3, TransferableRecordRegistry.
+   Each source's own `getLogs` is then answered from that response. Topics are not filtered: the
+   CU price is the same, and an address filter already returns exactly the contracts' events. The
+   range is the profile's 10,000, which fits the Pay As You Go limit for testnets and the dashboard's
+   "10K blocks on some networks from Feb 1" notice. A refused range is halved, and a limit the
+   provider states in its refusal becomes the ceiling (`chunking.ts`).
+2. **One head read per chain per tick.** `getBlockNumber()` is memoized for the tick, and every
+   source on the chain gets the same head. A failed read is not memoized. A tick with no new safe
+   block sends no `eth_getLogs` at all.
+3. **Cursors in the database** (`registro_checkpoints`, unchanged): saved after every range, read
+   back on restart. Nothing is rescanned. Only a real gap is fetched separately: a source behind
+   the others, or a new offering's backfill.
+4. **Solana `until`** (`solana-cursor.ts`). `getSignaturesForAddress` passes
+   `until` = the newest processed signature, now stored in
+   `registro_checkpoints.ultima_assinatura` (migration 017). An idle poll then returns an empty
+   page instead of the newest 1,000 signatures. `limit` stays 1,000, the method's maximum: CU are
+   per call, so the largest page means the fewest calls when catching up. Paging always goes down
+   to the cursor, because the API cannot return the oldest new signatures first. The slot guard
+   stays as the stop condition when the signature is unknown. Applies to all four Solana sources.
+
+The Exchange settlement sources (Base, Robinhood, Tempo and, once deployed, HyperEVM) keep their
+own `eth_getLogs` and their `finalized` head. They run only on the lease holder, and the Register
+loops run on every replica. Today none of those networks is on Alchemy, and the Exchange's
+HyperEVM source is off, so on Alchemy this changes nothing. F1 counts them separately.

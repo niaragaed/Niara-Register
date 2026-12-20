@@ -5,6 +5,7 @@ import { BorshReader, programDataPayloads, type SolanaRpc } from "./solana";
 import { createChunkController, createConcurrencyController, fetchAdaptive } from "./chunking";
 import { backfillLine, createChainRate, scanParallel } from "./parallel-scan";
 import { withBackoff, type BackoffOptions } from "./rate-limit";
+import { listNewSignatures, newestOf } from "./solana-cursor";
 
 /**
  * v2 sources: SignatureRegistryV2 + TransferableRecordRegistry on the EVM
@@ -82,7 +83,9 @@ export type V2Db = {
   saveSignatureV2(row: NewSignatureV2): Promise<void>;
   saveEtrEvent(row: NewEtrEvent): Promise<void>;
   readCheckpoint(source: string, fallback: number): Promise<number>;
-  saveCheckpoints(sources: string[], block: number): Promise<void>;
+  /** Solana v2 also passes the newest processed signature (the next `until`). */
+  saveCheckpoints(sources: string[], block: number, lastSignature?: string): Promise<void>;
+  readLastSignature?(source: string): Promise<string | null>;
 };
 
 const hex32 = (v: string) => `0x${v.replace(/^0x/, "").toLowerCase().padStart(64, "0")}`;
@@ -306,9 +309,17 @@ export function createEvmV2Indexer(deps: {
     return { saved, upToDate: checkpoint >= tip };
   }
 
+  /** The next eth_getLogs this source would send for `head` (chain-loop.ts prefetches it), or null. */
+  function plan(head: number): { from: number; to: number; addresses: string[] } | null {
+    const tip = head - deps.confirmations;
+    if (checkpoint >= tip || addresses.length === 0) return null;
+    return { from: checkpoint + 1, to: Math.min(checkpoint + controller.size, tip), addresses };
+  }
+
   return {
     start,
     cycle,
+    plan,
     get checkpoint() {
       return checkpoint;
     },
@@ -435,8 +446,6 @@ export function recordV3Address(hashHex: string, signer: string, program: Public
   )[0];
 }
 
-const PAGE_SIZE = 1000;
-
 export function createSolanaV2Indexer(deps: {
   rpc: Omit<SolanaRpc, "getTransaction"> & {
     getTransaction(
@@ -455,28 +464,18 @@ export function createSolanaV2Indexer(deps: {
   const options: BackoffOptions = { ...deps.backoff, sleep: deps.sleep };
   const net = <T,>(fn: () => Promise<T>, context: string) => withBackoff(fn, `solana-v2: ${context}`, options);
   let checkpoint = 0;
+  let lastSignature: string | null = null;
 
   async function start() {
     checkpoint = await db.readCheckpoint(SOURCE_SOLANA_V2, deps.startSlot);
+    lastSignature = (await db.readLastSignature?.(SOURCE_SOLANA_V2)) ?? null;
   }
 
-  async function newSignatures() {
-    const found: { signature: string; slot: number; err: unknown }[] = [];
-    let before: string | undefined;
-    for (;;) {
-      const page = await net(() => rpc.getSignaturesForAddress(program, { before, limit: PAGE_SIZE }, "finalized"), "getSignaturesForAddress");
-      let reached = false;
-      for (const s of page) {
-        if (s.slot <= checkpoint) {
-          reached = true;
-          break;
-        }
-        found.push(s);
-      }
-      if (reached || page.length < PAGE_SIZE) break;
-      before = page[page.length - 1].signature;
-    }
-    return found.reverse();
+  function newSignatures() {
+    return listNewSignatures(
+      (o) => net(() => rpc.getSignaturesForAddress(program, o, "finalized"), "getSignaturesForAddress"),
+      { slot: checkpoint, lastSignature },
+    );
   }
 
   async function processTransaction(signature: string, txSlot: number): Promise<number> {
@@ -565,10 +564,11 @@ export function createSolanaV2Indexer(deps: {
       if (s.err) continue;
       saved += await processTransaction(s.signature, s.slot);
     }
-    if (found.length > 0) {
-      const highest = Math.max(...found.map((s) => s.slot));
-      await db.saveCheckpoints([SOURCE_SOLANA_V2], highest);
-      checkpoint = highest;
+    const newest = newestOf(found);
+    if (newest) {
+      await db.saveCheckpoints([SOURCE_SOLANA_V2], newest.slot, newest.signature);
+      checkpoint = newest.slot;
+      lastSignature = newest.signature;
     }
     return { transactions: found.length, saved };
   }

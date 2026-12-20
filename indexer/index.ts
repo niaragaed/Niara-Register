@@ -16,22 +16,55 @@ import { startExchangeIndexer } from "./exchange";
 import { startApiServer } from "./exchange-api";
 import { createHeadReader } from "./exchange-head";
 import { logRpcSources, redactRpcUrl } from "./rpc-sources";
-import { createAdaptivePoll, describeProfiles } from "./profiles";
+import { chainProfile, describeProfiles, type IndexedNetwork } from "./profiles";
+import { createSharedEvmRpc, type SharedEvmRpc } from "./chain-rpc";
+import { createChainTick, runChainLoop, type ChainParticipant } from "./chain-loop";
 
 // Entry point: wires the core (indexer.ts) to the real dependencies (Alchemy
 // RPC, Supabase, the real clock) and runs the loop.
 
-// ethers retries HTTP 429 on its own, silently, up to 12 times. Turned off
-// here: the rate limit is handled in rate-limit.ts, with a known-cap backoff and logs.
-const request = new ethers.FetchRequest(config.rpcUrl);
-request.retryFunc = async () => false;
-const provider = new ethers.JsonRpcProvider(request, 11155111, { staticNetwork: true });
+// One provider per EVM network, shared by all of that network's sources, and
+// one SharedEvmRpc on top (chain-rpc.ts): one head read and one eth_getLogs per
+// chain per tick. ethers retries HTTP 429 on its own, silently, up to 12
+// times; turned off here: the rate limit is handled in rate-limit.ts, with a
+// known-cap backoff and logs.
+const providers = new Map<string, ethers.JsonRpcProvider>();
+const sharedRpcs = new Map<string, SharedEvmRpc>();
 
-const tokens = new Tokens(provider);
+function evmProvider(network: string, rpcUrl: string, chainId: number): ethers.JsonRpcProvider {
+  let p = providers.get(network);
+  if (!p) {
+    const request = new ethers.FetchRequest(rpcUrl);
+    request.retryFunc = async () => false;
+    p = new ethers.JsonRpcProvider(request, chainId, { staticNetwork: true });
+    providers.set(network, p);
+  }
+  return p;
+}
+
+function sharedEvmRpc(network: string, rpcUrl: string, chainId: number): SharedEvmRpc {
+  let s = sharedRpcs.get(network);
+  if (!s) {
+    const p = evmProvider(network, rpcUrl, chainId);
+    s = createSharedEvmRpc({
+      getBlockNumber: () => p.getBlockNumber(),
+      getLogs: (f) => p.getLogs(f),
+      getBlock: async (b) => {
+        const block = await p.getBlock(b);
+        return block ? { timestamp: block.timestamp } : null;
+      },
+    });
+    sharedRpcs.set(network, s);
+  }
+  return s;
+}
+
+const sepoliaRpc = sharedEvmRpc("sepolia", config.rpcUrl, 11155111);
+const tokens = new Tokens(evmProvider("sepolia", config.rpcUrl, 11155111));
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const indexer = createIndexer({
-  rpc: provider,
+  rpc: sepoliaRpc,
   tokens,
   db,
   cfg: config,
@@ -71,19 +104,16 @@ const pmesSolanaIndexer = config.pmesSolana.enabled
 
 // Additional EVM networks (Base Sepolia, Robinhood Chain Testnet, HyperEVM
 // Testnet, Tempo Testnet): the same RegistroAssinaturas, each with its own
-// provider (without ethers' silent retry), checkpoint and loop.
+// checkpoint, on its network's shared RPC and chain loop.
 const extraEvmIndexers = config.extraEvmNetworks
   .filter((n) => n.enabled)
   .map((n) => {
-    const req = new ethers.FetchRequest(n.rpcUrl);
-    req.retryFunc = async () => false;
-    const networkProvider = new ethers.JsonRpcProvider(req, n.chainId, { staticNetwork: true });
     return {
       cfg: n,
       idx: createEvmSignatureIndexer({
         network: n.network,
         source: n.source,
-        rpc: networkProvider,
+        rpc: sharedEvmRpc(n.network, n.rpcUrl, n.chainId),
         db,
         address: n.address,
         deployBlock: n.deployBlock,
@@ -104,22 +134,12 @@ const extraEvmIndexers = config.extraEvmNetworks
 const v2EvmIndexers = config.v2.evm
   .filter((n) => n.enabled)
   .map((n) => {
-    const req = new ethers.FetchRequest(n.rpcUrl);
-    req.retryFunc = async () => false;
-    const networkProvider = new ethers.JsonRpcProvider(req, n.chainId, { staticNetwork: true });
     return {
       cfg: n,
       idx: createEvmV2Indexer({
         network: n.network,
         source: n.source,
-        rpc: {
-          getBlockNumber: () => networkProvider.getBlockNumber(),
-          getLogs: (f) => networkProvider.getLogs(f),
-          getBlock: async (b) => {
-            const block = await networkProvider.getBlock(b);
-            return block ? { timestamp: block.timestamp } : null;
-          },
-        },
+        rpc: sharedEvmRpc(n.network, n.rpcUrl, n.chainId),
         db,
         registry: n.registry,
         registryV3: n.registryV3,
@@ -152,48 +172,71 @@ const solanaV2Indexer = config.v2.solana.enabled
     })
   : null;
 
-/**
- * Runs `cycle` forever on the network profile's adaptive schedule: at once
- * while behind, the base interval after events, doubling up to idleMaxMs while
- * idle. A cycle error is logged and never brings the process down.
- */
-async function pollLoop(
-  label: string,
-  schedule: { pollIntervalMs: number; idleMaxMs: number },
-  cycle: () => Promise<{ found: number; upToDate: boolean }>,
-): Promise<void> {
-  const poll = createAdaptivePoll(schedule);
-  for (;;) {
-    let result = { found: 0, upToDate: true, failed: false };
-    try {
-      result = { ...(await cycle()), failed: false };
-    } catch (error) {
-      result.failed = true;
-      console.error(`[indexer] ${label}: cycle error, retrying in the next one:`, error);
-    }
-    const wait = poll.next(result);
-    if (wait > 0) await sleep(wait);
+// ── chain loops ──────────────────────────────────────────────────────────────────
+// Every Register source joins its chain's loop (chain-loop.ts): one tick per
+// chain on the network profile's adaptive schedule, sources in order, an error
+// in one never stopping the others.
+
+type Schedule = { pollIntervalMs: number; idleMaxMs: number };
+const chains = new Map<IndexedNetwork, { participants: ChainParticipant[]; schedules: Schedule[] }>();
+
+function joinChain(network: IndexedNetwork, participant: ChainParticipant, schedule: Schedule, first = false): void {
+  const chain = chains.get(network) ?? { participants: [], schedules: [] };
+  if (first) chain.participants.unshift(participant);
+  else chain.participants.push(participant);
+  chain.schedules.push(schedule);
+  chains.set(network, chain);
+}
+
+/** One loop per chain. A source's own poll variable can only make its chain faster, never slower. */
+function startChainLoops(): void {
+  for (const [network, chain] of chains) {
+    const schedule = {
+      pollIntervalMs: Math.min(...chain.schedules.map((s) => s.pollIntervalMs)),
+      idleMaxMs: Math.max(...chain.schedules.map((s) => s.idleMaxMs)),
+    };
+    const tick = createChainTick({
+      network,
+      participants: chain.participants,
+      rpc: sharedRpcs.get(network) ?? null,
+      maxBlockRange: chainProfile(network).maxBlockRange,
+    });
+    console.log(
+      `[indexer] ${network}: one loop for ${chain.participants.map((p) => p.label).join(", ")} — poll ${schedule.pollIntervalMs / 1000}s, idle backoff up to ${schedule.idleMaxMs / 1000}s`,
+    );
+    void runChainLoop(schedule, tick, sleep);
   }
 }
 
-function v2EvmLoop({ cfg, idx }: (typeof v2EvmIndexers)[number]): Promise<void> {
-  return pollLoop(`${cfg.network}-v2`, cfg, async () => {
-    const r = await idx.cycle();
-    if (r.saved > 0) console.log(`[indexer] ${cfg.network}-v2: ${r.saved} row(s) saved — checkpoint block ${idx.checkpoint}`);
-    return { found: r.saved, upToDate: r.upToDate };
-  });
+function evmParticipant(
+  label: string,
+  idx: { cycle(): Promise<{ saved: number; upToDate: boolean }>; plan(head: number): { from: number; to: number; addresses: string[] } | null; checkpoint: number },
+  what: string,
+): ChainParticipant {
+  return {
+    label,
+    plan: (head) => idx.plan(head),
+    async cycle() {
+      const r = await idx.cycle();
+      if (r.saved > 0) console.log(`[indexer] ${label}: ${r.saved} ${what} saved — checkpoint block ${idx.checkpoint}`);
+      return { found: r.saved, upToDate: r.upToDate };
+    },
+  };
 }
 
-async function solanaV2Loop(): Promise<void> {
-  const idx = solanaV2Indexer;
-  if (!idx) return;
-  return pollLoop("solana-v2", config.v2.solana, async () => {
-    const { transactions, saved } = await idx.cycle();
-    if (transactions > 0) {
-      console.log(`[indexer] solana-v2: ${transactions} new transaction(s), ${saved} row(s) saved — checkpoint slot ${idx.checkpoint}`);
-    }
-    return { found: transactions, upToDate: true };
-  });
+function solanaParticipant(
+  label: string,
+  idx: { cycle(): Promise<{ transactions: number; saved: number }>; checkpoint: number },
+  what: string,
+): ChainParticipant {
+  return {
+    label,
+    async cycle() {
+      const { transactions, saved } = await idx.cycle();
+      if (transactions > 0) console.log(`[indexer] ${label}: ${transactions} new transaction(s), ${saved} ${what} saved — checkpoint slot ${idx.checkpoint}`);
+      return { found: transactions, upToDate: true };
+    },
+  };
 }
 
 /** Starts the v2 sources. A missing migration 011 only turns them off. */
@@ -209,7 +252,7 @@ async function startV2(): Promise<void> {
         const r = await v2.idx.cycle();
         console.log(`[dry-run] ${v2.cfg.network}-v2: ${r.saved} row(s) would be saved (up to date: ${r.upToDate})`);
       } else {
-        void v2EvmLoop(v2);
+        joinChain(v2.cfg.network, evmParticipant(`${v2.cfg.network}-v2`, v2.idx, "row(s)"), v2.cfg);
       }
     } catch (error) {
       console.error(`[indexer] ${v2.cfg.network}-v2: did not start:`, error);
@@ -223,7 +266,7 @@ async function startV2(): Promise<void> {
         const r = await solanaV2Indexer.cycle();
         console.log(`[dry-run] solana-v2: ${r.transactions} transaction(s), ${r.saved} row(s) would be saved`);
       } else {
-        void solanaV2Loop();
+        joinChain("solana-devnet", solanaParticipant("solana-v2", solanaV2Indexer, "row(s)"), config.v2.solana);
       }
     } catch (error) {
       console.error("[indexer] Solana v2: did not start:", error);
@@ -231,48 +274,6 @@ async function startV2(): Promise<void> {
   } else {
     console.log("[indexer] Solana v2: disabled (SOLANA_V2_DESATIVADO=1)");
   }
-}
-
-/** Same contract as solanaLoop: never brings the process down or blocks the other networks. */
-function extraEvmLoop({ cfg, idx }: (typeof extraEvmIndexers)[number]): Promise<void> {
-  // Behind (e.g. the first scan since the deploy): pollLoop carries on without waiting.
-  return pollLoop(cfg.network, cfg, async () => {
-    const r = await idx.cycle();
-    if (r.saved > 0) {
-      console.log(`[indexer] ${cfg.network}: ${r.saved} document(s) saved — checkpoint block ${idx.checkpoint}`);
-    }
-    return { found: r.saved, upToDate: r.upToDate };
-  });
-}
-
-/**
- * Never brings the process down: a Solana error is logged and the next cycle
- * resumes from the checkpoint. It does not block the EVM loop either; it runs
- * in parallel.
- */
-async function solanaLoop(): Promise<void> {
-  const idx = solanaIndexer;
-  if (!idx) return;
-  return pollLoop("solana", config.solana, async () => {
-    const { transactions, saved } = await idx.cycle();
-    if (transactions > 0) {
-      console.log(`[indexer] solana: ${transactions} new transaction(s), ${saved} document(s) saved — checkpoint slot ${idx.checkpoint}`);
-    }
-    return { found: transactions, upToDate: true };
-  });
-}
-
-/** Same contract as solanaLoop: never brings the process down or blocks the other loops. */
-async function pmesSolanaLoop(): Promise<void> {
-  const idx = pmesSolanaIndexer;
-  if (!idx) return;
-  return pollLoop("pmes-solana", config.pmesSolana, async () => {
-    const { transactions, saved } = await idx.cycle();
-    if (transactions > 0) {
-      console.log(`[indexer] pmes-solana: ${transactions} new transaction(s), ${saved} event(s) saved — checkpoint slot ${idx.checkpoint}`);
-    }
-    return { found: transactions, upToDate: true };
-  });
 }
 
 async function loop(): Promise<void> {
@@ -300,7 +301,7 @@ async function loop(): Promise<void> {
       const r = await extra.idx.cycle();
       console.log(`[dry-run] ${extra.cfg.network}: ${r.saved} document(s) would be saved (up to date: ${r.upToDate})`);
     } else {
-      void extraEvmLoop(extra);
+      joinChain(extra.cfg.network, evmParticipant(extra.cfg.network, extra.idx, "document(s)"), extra.cfg);
     }
   }
 
@@ -308,8 +309,8 @@ async function loop(): Promise<void> {
   if (config.dryRun && solanaIndexer) {
     const r = await solanaIndexer.cycle();
     console.log(`[dry-run] solana: ${r.transactions} transaction(s), ${r.saved} document(s) would be saved`);
-  } else {
-    void solanaLoop();
+  } else if (solanaIndexer) {
+    joinChain("solana-devnet", solanaParticipant("solana", solanaIndexer, "document(s)"), config.solana);
   }
 
   if (pmesSolanaIndexer) {
@@ -322,7 +323,7 @@ async function loop(): Promise<void> {
         const r = await pmesSolanaIndexer.cycle();
         console.log(`[dry-run] pmes-solana: ${r.transactions} transaction(s), ${r.saved} event(s) would be saved`);
       } else {
-        void pmesSolanaLoop();
+        joinChain("solana-devnet", solanaParticipant("pmes-solana", pmesSolanaIndexer, "event(s)"), config.pmesSolana);
       }
     } catch (error) {
       // E.g. migration 010 has not run yet. Does not bring the rest of the indexer down.
@@ -346,20 +347,35 @@ async function loop(): Promise<void> {
     `[indexer] chunk of ${config.blockRangeChunk} blocks, ${config.confirmations} confirmations; backlog: up to ${config.backlogChunksPerCycle} calls per cycle, every ${config.backlogIntervalMs} ms; polling every ${config.pollIntervalMs / 1000}s, idle backoff up to ${config.idleMaxMs / 1000}s`,
   );
 
-  const poll = createAdaptivePoll(config);
-  while (true) {
-    const { upToDate, failed, found } = await indexer.cycle();
+  if (!config.dryRun) {
+    // The v1 batch first on Sepolia, then sepolia-v2: both served by one prefetch.
+    joinChain(
+      "sepolia",
+      {
+        label: "sepolia v1 batch",
+        plan: (head) => indexer.plan(head),
+        async cycle() {
+          // indexer.cycle() logs its own errors; catching up runs the next tick at once
+          // (backlog calls are already spaced by ATRASO_INTERVALO_MS).
+          const { upToDate, failed, found } = await indexer.cycle();
+          return { found, upToDate, failed };
+        },
+      },
+      config,
+      true,
+    );
+    startChainLoops();
+    return;
+  }
 
-    if (config.dryRun && upToDate) {
+  // Dry run: the v1 batch until it catches up, then the report.
+  while (true) {
+    const { upToDate, failed } = await indexer.cycle();
+    if (upToDate) {
       await dryRunReport();
       process.exit(0);
     }
-
-    // Catching up: straight to the next cycle (backlog calls are already
-    // spaced by ATRASO_INTERVALO_MS). Up to date: the adaptive interval. Error:
-    // the current interval.
-    const wait = poll.next({ found, upToDate, failed });
-    if (wait > 0) await sleep(wait);
+    if (failed) await sleep(config.pollIntervalMs);
   }
 }
 

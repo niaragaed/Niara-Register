@@ -3,6 +3,7 @@ import type { EventData, OfferingCreatedData } from "./events";
 import type { NewLedgerEntry } from "./db";
 import { withBackoff, type BackoffOptions } from "./rate-limit";
 import { programDataPayloads, BorshReader } from "./solana";
+import { listNewSignatures, newestOf } from "./solana-cursor";
 
 /**
  * Source `pmes-solana`: events from the niara-pmes-solana program (Niara-PMEs
@@ -31,7 +32,6 @@ export const SOURCE_PMES_SOLANA = "pmes-solana";
 export const PMES_SOLANA_NETWORK = "solana-devnet" as const;
 const CURRENCY_SYMBOL = "mBRL";
 const CURRENCY_DECIMALS = 6;
-const PAGE_SIZE = 1000;
 
 // IDL discriminators (niara-pmes-solana/idl/niara_pmes_solana.json), keyed by
 // on-chain event name.
@@ -156,7 +156,7 @@ export function decodeOfferingAccount(data: Buffer): OfferingAccountSummary | nu
 export type PmesSolanaRpc = {
   getSignaturesForAddress(
     address: PublicKey,
-    options: { before?: string; limit: number },
+    options: { before?: string; until?: string; limit: number },
     commitment: "finalized",
   ): Promise<{ signature: string; slot: number; err: unknown }[]>;
   getTransaction(
@@ -187,7 +187,9 @@ export type NewSolanaOffering = {
 export type PmesSolanaDb = {
   saveLedgerEntry(entry: NewLedgerEntry): Promise<void>;
   readCheckpoint(source: string, fallback: number): Promise<number>;
-  saveCheckpoints(sources: string[], block: number): Promise<void>;
+  /** Also the newest processed signature (the next `until`). */
+  saveCheckpoints(sources: string[], block: number, lastSignature?: string): Promise<void>;
+  readLastSignature?(source: string): Promise<string | null>;
   /** Solana offerings already registered (rede = 'solana-devnet'). */
   loadSolanaOfferings(): Promise<RegisteredSolanaOffering[]>;
   /** Saves (idempotent by address) and returns the assigned number. */
@@ -216,30 +218,20 @@ export function createPmesSolanaIndexer(deps: {
   const net = <T,>(fn: () => Promise<T>, context: string) => withBackoff(fn, `pmes-solana: ${context}`, options);
 
   let checkpoint = 0;
+  let lastSignature: string | null = null;
   const offerings = new Map<string, RegisteredSolanaOffering>();
 
   async function start(): Promise<void> {
     checkpoint = await db.readCheckpoint(SOURCE_PMES_SOLANA, deps.startSlot);
+    lastSignature = (await db.readLastSignature?.(SOURCE_PMES_SOLANA)) ?? null;
     for (const o of await db.loadSolanaOfferings()) offerings.set(o.endereco, o);
   }
 
-  async function newSignatures() {
-    const found: { signature: string; slot: number; err: unknown }[] = [];
-    let before: string | undefined;
-    for (;;) {
-      const page = await net(() => rpc.getSignaturesForAddress(program, { before, limit: PAGE_SIZE }, "finalized"), "getSignaturesForAddress");
-      let reached = false;
-      for (const s of page) {
-        if (s.slot <= checkpoint) {
-          reached = true;
-          break;
-        }
-        found.push(s);
-      }
-      if (reached || page.length < PAGE_SIZE) break;
-      before = page[page.length - 1].signature;
-    }
-    return found.reverse();
+  function newSignatures() {
+    return listNewSignatures(
+      (o) => net(() => rpc.getSignaturesForAddress(program, o, "finalized"), "getSignaturesForAddress"),
+      { slot: checkpoint, lastSignature },
+    );
   }
 
   async function readAccount(address: string): Promise<OfferingAccountSummary | null> {
@@ -410,10 +402,11 @@ export function createPmesSolanaIndexer(deps: {
       if (s.err) continue;
       saved += await processTransaction(s.signature, s.slot);
     }
-    if (found.length > 0) {
-      const highestSlot = Math.max(...found.map((s) => s.slot));
-      await db.saveCheckpoints([SOURCE_PMES_SOLANA], highestSlot);
-      checkpoint = highestSlot;
+    const newest = newestOf(found);
+    if (newest) {
+      await db.saveCheckpoints([SOURCE_PMES_SOLANA], newest.slot, newest.signature);
+      checkpoint = newest.slot;
+      lastSignature = newest.signature;
     }
     return { transactions: found.length, saved };
   }

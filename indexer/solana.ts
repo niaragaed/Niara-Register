@@ -1,6 +1,7 @@
 import { PublicKey } from "@solana/web3.js";
 import type { NewSignature } from "./db";
 import { withBackoff, type BackoffOptions } from "./rate-limit";
+import { listNewSignatures, newestOf } from "./solana-cursor";
 
 /**
  * Source `solana-assinaturas`: records of the niara-register-solana (Anchor)
@@ -20,7 +21,8 @@ import { withBackoff, type BackoffOptions } from "./rate-limit";
  *    forge a ledger row just by mentioning our address.
  * 3. Checks the event against the on-chain ["assinatura", hash] PDA account and
  *    stores what is IN THE ACCOUNT (the source of truth), not what came in the log.
- * 4. Saves the checkpoint = highest processed slot.
+ * 4. Saves the checkpoint = highest processed slot, and the newest processed
+ *    signature, the next cycle's `until` (solana-cursor.ts).
  *
  * Idempotent writes by (rede, hash_sha256): reprocessing a slot does not
  * duplicate. Commitment "finalized": the ledger only shows what can no longer
@@ -36,8 +38,6 @@ const SIGNATURE_SEED = Buffer.from("assinatura");
 // Discriminators from the program IDL (target/idl/niara_register_solana.json).
 const EVENT_DISC = Buffer.from([206, 226, 126, 15, 74, 52, 33, 1]);
 const ACCOUNT_DISC = Buffer.from([68, 120, 123, 196, 84, 89, 85, 188]);
-
-const PAGE_SIZE = 1000; // getSignaturesForAddress maximum
 
 // ── decoding (Borsh) ─────────────────────────────────────────────────────────────
 
@@ -159,7 +159,7 @@ export function recordAddress(hashHex: string, program: PublicKey): PublicKey {
 export type SolanaRpc = {
   getSignaturesForAddress(
     address: PublicKey,
-    options: { before?: string; limit: number },
+    options: { before?: string; until?: string; limit: number },
     commitment: "finalized",
   ): Promise<{ signature: string; slot: number; err: unknown }[]>;
   getTransaction(
@@ -172,7 +172,10 @@ export type SolanaRpc = {
 export type SolanaDb = {
   saveSignature(signature: NewSignature): Promise<void>;
   readCheckpoint(source: string, fallback: number): Promise<number>;
-  saveCheckpoints(sources: string[], block: number): Promise<void>;
+  /** `lastSignature`: the newest processed signature, stored for the next `until`. */
+  saveCheckpoints(sources: string[], block: number, lastSignature?: string): Promise<void>;
+  /** The stored `until`, or null (optional: without it every poll pages down to the slot). */
+  readLastSignature?(source: string): Promise<string | null>;
 };
 
 export function createSolanaIndexer(deps: {
@@ -190,32 +193,19 @@ export function createSolanaIndexer(deps: {
     withBackoff(fn, `solana: ${context}`, options);
 
   let checkpoint = 0;
+  let lastSignature: string | null = null;
 
   async function start(): Promise<void> {
     checkpoint = await db.readCheckpoint(SOURCE_SOLANA, deps.startSlot);
+    lastSignature = (await db.readLastSignature?.(SOURCE_SOLANA)) ?? null;
   }
 
-  /** Signatures with slot > checkpoint, oldest to newest. */
-  async function newSignatures() {
-    const found: { signature: string; slot: number; err: unknown }[] = [];
-    let before: string | undefined;
-    for (;;) {
-      const page = await net(
-        () => rpc.getSignaturesForAddress(program, { before, limit: PAGE_SIZE }, "finalized"),
-        "getSignaturesForAddress",
-      );
-      let reached = false;
-      for (const s of page) {
-        if (s.slot <= checkpoint) {
-          reached = true;
-          break;
-        }
-        found.push(s);
-      }
-      if (reached || page.length < PAGE_SIZE) break;
-      before = page[page.length - 1].signature;
-    }
-    return found.reverse();
+  /** Signatures newer than the cursor, oldest to newest. */
+  function newSignatures() {
+    return listNewSignatures(
+      (o) => net(() => rpc.getSignaturesForAddress(program, o, "finalized"), "getSignaturesForAddress"),
+      { slot: checkpoint, lastSignature },
+    );
   }
 
   async function processTransaction(signature: string, txSlot: number): Promise<number> {
@@ -270,10 +260,11 @@ export function createSolanaIndexer(deps: {
       if (s.err) continue; // a transaction that failed on-chain recorded nothing
       saved += await processTransaction(s.signature, s.slot);
     }
-    if (found.length > 0) {
-      const highestSlot = Math.max(...found.map((s) => s.slot));
-      await db.saveCheckpoints([SOURCE_SOLANA], highestSlot);
-      checkpoint = highestSlot;
+    const newest = newestOf(found);
+    if (newest) {
+      await db.saveCheckpoints([SOURCE_SOLANA], newest.slot, newest.signature);
+      checkpoint = newest.slot;
+      lastSignature = newest.signature;
     }
     return { transactions: found.length, saved };
   }
