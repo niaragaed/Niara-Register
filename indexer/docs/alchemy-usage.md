@@ -1,0 +1,167 @@
+# Indexer Alchemy usage: diagnosis, reconciliation and projection
+
+Written 2026-12-20 from the code at commit `eb407ff` (before the changes this document goes with)
+and the Alchemy dashboard of team Niara for 2026-12-01 → 2026-12-19 (plan Pay As You Go, 50M CU
+per month, shared with the Niara Wallet).
+
+## Alchemy compute-unit costs used here
+
+From Alchemy's official table, <https://www.alchemy.com/docs/reference/compute-unit-costs>
+(read 2026-12-20):
+
+| Method | CU per call | Table |
+|---|---|---|
+| `eth_getLogs` | 60 | EVM |
+| `eth_blockNumber` | 10 | EVM |
+| `eth_getBlockByNumber` | 20 | EVM |
+| `eth_call` | 26 | EVM |
+| `eth_chainId` | 0 | EVM |
+| `eth_subscribe` | 10 | EVM |
+| `getSignaturesForAddress` | 40 | Solana: Standard JSON-RPC Methods |
+| `getTransaction` | 40 | Solana |
+| `getSlot` | 20 | Solana |
+| `getAccountInfo` | 10 | Solana |
+
+The cost is per call: an `eth_getLogs` over 1 block and over 10,000 blocks cost the same 60 CU,
+and so do one address and twenty. Webhooks and WebSocket subscriptions are billed by bandwidth
+instead.
+
+## A1. Every RPC call the indexer makes, per chain (before)
+
+Loops sleep only when a cycle ends up to date. A loop that is behind starts the next cycle at
+once. "Cycle" below means one turn of that loop.
+
+### Ethereum Sepolia: `ALCHEMY_API_KEY` (Alchemy). 2 loops
+
+| Loop | Call | When | Range / filter | Code |
+|---|---|---|---|---|
+| v1 batch (`pmes`, `assinaturas`, `orquestrador`) | `eth_blockNumber` | every cycle | — | `indexer.ts:497` |
+| | `eth_getLogs` | every cycle with a new block | from the leading checkpoint + 1 to **latest** (no confirmations), chunks of `BLOCK_RANGE_CHUNK` = 500; addresses: every offering + RegistroAssinaturas + OfertaOrquestrador, no topics | `indexer.ts:353`, `indexer.ts:375-386`, `config.ts:149` |
+| | `eth_getBlockByNumber` | once per block that has an event | — | `indexer.ts:143` |
+| | `eth_call` (decimals, symbol, moeda, metadata) | per event, cached per offering | — | `indexer.ts:112-118`, `tokens.ts` |
+| | `eth_getLogs` (catch-up, backfill) | only when a source is behind or a new offering needs a backfill | up to 60 calls per cycle (`CHUNKS_ATRASO_POR_CICLO`), 300 ms apart | `indexer.ts:397-468`, `config.ts:155-156` |
+| | sleep | 30 s (`POLL_INTERVAL_MS`) | | `index.ts:642`, `config.ts:146` |
+| `sepolia-v2` | `eth_blockNumber` | every cycle | — | `v2.ts:275` |
+| | `eth_getLogs` | every cycle with a new safe block | checkpoint + 1 → latest − 5, chunks of 500; addresses: SignatureRegistryV2, V3, TransferableRecordRegistry | `v2.ts:296-305`, `config.ts:294-295` |
+| | `eth_getBlockByNumber` | per block with a transferable-record event | — | `v2.ts:250` |
+| | sleep | 30 s (`POLL_INTERVAL_MS`) | | `index.ts:447`, `config.ts:119` |
+
+Two loops on the same chain read the same head and send two `eth_getLogs` per 30 s.
+
+### HyperEVM testnet: `HYPEREVM_RPC_URL` (Alchemy since about 2026-12-01). 2 loops
+
+| Loop | Call | When | Range / filter | Code |
+|---|---|---|---|---|
+| `hyperevm-testnet-assinaturas` | `eth_blockNumber` | every cycle | — | `evm-signatures.ts:124` |
+| | `eth_getLogs` | per **10-block** range, 4 at once, up to 30 ranges per cycle, 1 s between rounds | checkpoint + 1 → latest − 2; address RegistroAssinaturas | `evm-signatures.ts:127-142`, `parallel-scan.ts:224-286`, `config.ts:255-260` |
+| | sleep | 30 s (`HYPEREVM_POLL_INTERVAL_MS`) when up to date | | `index.ts:517`, `config.ts:61` |
+| `hyperevm-testnet-v2` | `eth_blockNumber` | every cycle | — | `v2.ts:275` |
+| | `eth_getLogs` | per **10-block** range, 4 at once | checkpoint + 1 → latest − 2; addresses V2, V3, ETR | `v2.ts:277-294`, `config.ts:331-335` |
+| | `eth_getBlockByNumber` | per block with an ETR event | — | `v2.ts:250` |
+| | sleep | 30 s (`POLL_INTERVAL_MS`) | | `index.ts:447` |
+
+A refused or timed-out range is halved and retried (`chunking.ts:203-231`,
+`parallel-scan.ts:262-281`). A 429 waits 1 s, 2 s, 4 s and so on, up to 6 attempts
+(`rate-limit.ts:306-324`).
+
+### Solana devnet. Exchange source on Alchemy, 3 Register loops on `SOLANA_RPC_URL`
+
+| Loop | Call | When | Code |
+|---|---|---|---|
+| `exchange-solana-devnet` (`EXCHANGE_SOLANA_RPC_URL`) | `getSlot` (finalized) | every cycle | `exchange-solana.ts:508` |
+| | `getSignaturesForAddress` (limit 1000, `before` pagination down to the cursor slot) | every cycle | `exchange-solana.ts:422-446` |
+| | `getTransaction` | per new signature | `exchange-solana.ts:461` |
+| | `getAccountInfo` | per mint, first time seen | `exchange-solana.ts:451` |
+| | sleep | 30 s (`EXCHANGE_SOLANA_POLL_INTERVAL_MS`) | `exchange.ts:93`, `exchange-config.ts:173` |
+| `solana-assinaturas`, `solana-v2` (same program, two loops), `pmes-solana` | `getSignaturesForAddress` (limit 1000, down to the checkpoint slot) | every cycle, each loop | `solana.ts:199-219`, `v2.ts:463-480`, `pmes-solana.ts:230` |
+| | `getTransaction`, `getAccountInfo` | per new signature / event | `solana.ts:222,232`, `v2.ts:483,500`, `pmes-solana.ts:246,364` |
+| | sleep | 30 s (`SOLANA_POLL_INTERVAL_MS`, `PMES_SOLANA_POLL_INTERVAL_MS`) | `index.ts:462,539,557` |
+
+The public API's `GET /v1/networks` also reads `getSlot` (Solana) or the finalized block (EVM) for
+each Exchange network, cached for 30 s, only when someone opens the page (`exchange-head.ts:561-595`).
+
+### Other EVM networks (Base Sepolia, Robinhood, Tempo) and Exchange EVM sources
+
+These use the same code as HyperEVM, with chunks of 200, 2000 and 5000. Each network has 2 Register
+loops, plus one Exchange loop per network with `eth_getBlockByNumber("finalized")` and `eth_getLogs`
+over 2 addresses and 2 topics (`exchange-evm.ts:190,330`). None of them shows on the Alchemy
+dashboard, so their RPCs are not this Alchemy app (see [Gaps](#gaps-and-findings)).
+
+### Cursors and restarts
+
+- Every source keeps its cursor in `registro_checkpoints` (`db.ts:225` read, `db.ts:242` upsert;
+  Exchange: `exchange-db.ts:147,153`). It is saved after every range (`evm-signatures.ts:117`,
+  `v2.ts:269`), every batch (`indexer.ts:382`), or at the end of a Solana cycle (`solana.ts:275`).
+- On restart each source reads its cursor back (`indexer.ts:519-524`, `evm-signatures.ts:79`,
+  `v2.ts:237`, `solana.ts:195`, `exchange-solana.ts:419`) and resumes there: **no rescan**. What
+  is lost is in-memory only: the learned range size and concurrency (`chunking.ts`), and the
+  token and mint caches.
+- During a deploy, Railway runs the old and new instances side by side for a while. The Register
+  loops have no lease, so both instances poll during that overlap. Only the Exchange sources are
+  single-instance (`exchange.ts:49-63`).
+
+### The Dec 1–2 spike (about 9M CU/day)
+
+- No indexer commit landed after 2026-11-27 (`git log`), so no code change caused it.
+- Cursors are persistent and restarts resume (above), so it was not a rescan.
+- The per-network totals put all of it on HyperEVM: Sepolia 7.25M ≈ 19 × 0.40M and Solana
+  3.1M ≈ 19 × 0.17M, so HyperEVM used about 37.7M − 17 × 1.26M ≈ 16.3M over Dec 1–2, ≈ 8.1M/day.
+  That is ≈ 6.9M/day above steady state, or ≈ 115,000 extra `eth_getLogs` per day.
+- That matches a backlog catch-up at 10 blocks per call: ≈ 1.1M blocks a day on top of the
+  head. Before Alchemy, both HyperEVM sources were on the public RPC, which reached at most about
+  5.4 blocks/s with frequent 5 s timeouts (README, "Parallel ranges"; commit `3a3410f`), so they
+  were behind when `HYPEREVM_RPC_URL` moved to Alchemy. A source that is behind does not sleep
+  (`index.ts:447,517`) and runs 4 ranges at once.
+- This is an inference from the arithmetic and the code. Railway's logs for Dec 1–2 would
+  confirm it with the `blocks/s, N blocks behind, ETA` lines (`parallel-scan.ts:305-310`).
+
+### Why HyperEVM costs about 3× Sepolia
+
+- **Range ceiling of 10 blocks** (`config.ts:255,331`). It was set for the public HyperEVM RPC,
+  which times out above about 10 blocks (`config.ts:250-254`). Alchemy Pay As You Go accepts
+  10,000 blocks on testnets ("All Other Chains", eth_getLogs page).
+- **Block rate about 1 block/s** (`config.ts:259`, measured 2026-11-27) against 12 s on Sepolia.
+  At 10 blocks per call, cost grows with blocks: ≥ 86,400 / 10 = 8,640 `eth_getLogs` per
+  source per day, whatever the poll interval. On Sepolia one call per 30 s covers about 2.5
+  blocks, so cost grows with cycles: 2,880 per source per day.
+- **Two loops** (v1 and v2) on the same chain, each with its own head read and its own getLogs.
+- Retries are not the cause. A 429 or a timeout costs at most a few retries, and the per-method
+  numbers below leave no room for many.
+
+## A2. Calls and CU per day from the code, reconciled with the dashboard
+
+Nominal 30 s sleep gives 2,880 cycles per loop per day. The dashboard's `eth_blockNumber` count
+implies a real period of about 33.5 s (sleep plus cycle time), about 2,580 cycles. Per-day
+dashboard figures are the Dec 3–19 steady state unless noted.
+
+| Chain | Method | Calls/day (code) | CU/call | CU/day (code) | Dashboard | Note |
+|---|---|---|---|---|---|---|
+| HyperEVM | `eth_blockNumber` | 2 loops × 2,580 = 5,160 | 10 | 52k | | |
+| HyperEVM | `eth_getLogs` | ≥ 2 × 8,640 = 17,280, ≈ 20,000 with the partial range each cycle ends on | 60 | 1.04M–1.20M | | about 8.6 blocks per call on average |
+| **HyperEVM total** | | | | **1.09M–1.25M** | **1.26M** | ✓ |
+| Sepolia | `eth_blockNumber` | 2 × 2,880 | 10 | 58k | | |
+| Sepolia | `eth_getLogs` | 2 × 2,880 | 60 | 346k | | plus a `getBlock` per event block, negligible |
+| **Sepolia total** | | | | **403k** | **0.40M** | ✓ |
+| Solana | `getSlot` | 1 × 2,711 | 20 | 54k | getSlot 1.03M / 19 d = 54.2k | same call count as below |
+| Solana | `getSignaturesForAddress` | 1 × 2,711 | 40 | 108k | 2.06M / 19 d = 108.4k | |
+| **Solana total** | | | | **163k** | **0.17M** | ✓ only the Exchange source |
+| All | `eth_blockNumber` | 4 loops × 2,580 = 10,320 | 10 | 103k | 1.96M / 19 d = 103k | ✓ |
+| All | `eth_getLogs` | | 60 | 1.39M–1.55M steady | 43.0M / 19 d = 2.26M (includes Dec 1–2) | ✓ with the spike above |
+
+### Gaps and findings
+
+1. **The Register's own Solana loops are not on this Alchemy app.** `getSignaturesForAddress`
+   and `getSlot` have the same call count (2,711/day, one 31.9 s loop). Only
+   `exchange-solana.ts:508` plus `:426` call both once per cycle. The three Register Solana loops
+   would add ≥ 3 × 2,880 × 40 = 346k CU/day of `getSignaturesForAddress`, and that is missing. So
+   `SOLANA_RPC_URL` points elsewhere: the default `https://api.devnet.solana.com`
+   (`config.ts:183`) or another provider. Either breaks "Alchemy is the only provider". The
+   startup line `[indexer] RPC — solana (Register v1), solana-v2, pmes-solana: …` in Railway shows
+   which host (key redacted).
+2. **Base, Robinhood and Tempo are not on Alchemy either.** No Register traffic from them reaches
+   the dashboard. Their defaults are public RPCs (`config.ts:215,230,267`). An Exchange source on
+   Base via Alchemy alone would cost ≥ 2,880 × 80 = 230k CU/day, and Base shows 18k in 19 days.
+3. **Base 18k CU.** No Register loop produces that little. The team total (48.08M) minus the
+   Register app (48.04M) leaves 40k CU for the other app, so the 18k is most likely the Wallet's.
+4. **Sepolia v1 reads up to `latest`** (`indexer.ts:375-386`, no confirmations), while
+   `sepolia-v2` keeps 5. A Sepolia reorg could leave a v1 row for a block that no longer exists.
