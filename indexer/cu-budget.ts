@@ -80,7 +80,9 @@ export type BudgetSnapshot = {
   /** used / budget × 100, one decimal; null when the guard is off. */
   percent: number | null;
   paused: boolean;
-  /** When a paused chain resumes (next UTC midnight). */
+  /** What paused it: the chain's daily budget, or the Register's monthly allocation. */
+  pausedBy: "day" | "month" | null;
+  /** When a paused chain resumes (next UTC midnight, or the 1st of next month for the monthly allocation). */
   resumesAt: string | null;
   /** True when the last exchange with the shared counter worked; false = in memory only. */
   persisted: boolean;
@@ -88,6 +90,9 @@ export type BudgetSnapshot = {
   calls: number;
   byMethod: Record<string, { calls: number; cu: number }>;
 };
+
+/** The Register's monthly allocation (cu-plan.ts) and its use, all chains and replicas. */
+export type MonthSnapshot = { month: string; allocation: number; used: number; percent: number | null; paused: boolean; resumesAt: string | null };
 
 /** One delta of the shared counter (a row of indexer_cu_usage). */
 export type CuRow = { network: string; day: string; method: string; calls: number; cu: number };
@@ -127,6 +132,11 @@ type Log = { warn(message: string): void; error(message: string): void; info(mes
 const DAY_MS = 86_400_000;
 const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 const nextUtcMidnight = (ms: number) => (Math.floor(ms / DAY_MS) + 1) * DAY_MS;
+const utcMonth = (ms: number) => new Date(ms).toISOString().slice(0, 7);
+const nextUtcMonth = (ms: number) => {
+  const d = new Date(ms);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+};
 const unknownWarned = new Set<string>();
 const defaultLog: Log = {
   warn: (m) => console.warn(m),
@@ -143,6 +153,8 @@ export function createCuMeter(options: {
   log?: Log;
   /** Keep unsent deltas of past days (true when a store will send them). */
   keepPastDays?: boolean;
+  /** The registry's monthly allocation guard: the resume time (ISO) while it is spent, else null. */
+  monthPause?: () => string | null;
 }): CuMeter {
   const { network } = options;
   const budget = Math.max(0, options.dailyBudget);
@@ -227,16 +239,19 @@ export function createCuMeter(options: {
     network,
     charge(methods) {
       rollover();
+      const month = options.monthPause?.() ?? null;
+      if (month) throw new BudgetPausedError(network, month);
       if (isPaused) throw new BudgetPausedError(network, resumesAt());
       for (const method of Array.isArray(methods) ? methods : [methods]) chargeOne(method);
       evaluate();
     },
     paused() {
       rollover();
-      return isPaused;
+      return isPaused || !!options.monthPause?.();
     },
     msUntilResume() {
-      return Math.max(0, nextUtcMidnight(now()) - now());
+      const month = options.monthPause?.();
+      return Math.max(0, (month ? Date.parse(month) : nextUtcMidnight(now())) - now());
     },
     snapshot() {
       rollover();
@@ -247,8 +262,9 @@ export function createCuMeter(options: {
         budget,
         used: u,
         percent: budget > 0 ? Math.round((u / budget) * 1000) / 10 : null,
-        paused: isPaused,
-        resumesAt: isPaused ? resumesAt() : null,
+        paused: isPaused || !!options.monthPause?.(),
+        pausedBy: options.monthPause?.() ? "month" : isPaused ? "day" : null,
+        resumesAt: options.monthPause?.() ?? (isPaused ? resumesAt() : null),
         persisted,
         calls,
         byMethod: Object.fromEntries(Object.entries(byMethod).map(([k, v]) => [k, { ...v }])),
@@ -325,9 +341,17 @@ export function meteredJsonRpc<R extends <T = unknown>(method: string, params: u
  */
 export function createBudgetRegistry(
   budgetFor: (network: string) => number,
-  options: { now?: () => number; log?: Log; store?: CuStore; sleep?: (ms: number) => Promise<void> } = {},
+  options: {
+    now?: () => number;
+    log?: Log;
+    store?: CuStore;
+    sleep?: (ms: number) => Promise<void>;
+    /** The Register's monthly CU allocation, all chains and replicas (cu-plan.ts); 0 or absent = no monthly guard. */
+    monthlyAllocation?: number;
+  } = {},
 ) {
   const { store } = options;
+  const allocation = Math.max(0, options.monthlyAllocation ?? 0);
   const now = options.now ?? Date.now;
   const log: Log = options.log ?? defaultLog;
   const meters = new Map<string, CuMeter>();
@@ -335,13 +359,70 @@ export function createBudgetRegistry(
   /** The day's shared totals at the last flush, for meters created afterwards. */
   let lastTotals: { day: string; byNetwork: Map<string, number> } | null = null;
   let failing: string | null = null;
+  /** Monthly guard state, for the UTC month in `month`. */
+  let month = utcMonth(now());
+  let monthWarned = false;
+  let monthPaused = false;
+  let paceWarnedOn = "";
+
+  function rollMonth(): void {
+    const current = utcMonth(now());
+    if (current === month) return;
+    if (monthPaused) log.info(`[budget] new UTC month ${current}: Register polling resumed`);
+    month = current;
+    monthWarned = false;
+    monthPaused = false;
+    monthUsed.clear();
+  }
+
+  /** Resume time while the monthly allocation is spent, else null. */
+  function monthPause(): string | null {
+    rollMonth();
+    return monthPaused ? new Date(nextUtcMonth(now())).toISOString() : null;
+  }
+
+  /** The month's CU across chains and replicas: the shared totals plus what is not sent yet. */
+  function monthTotal(): number {
+    let total = 0;
+    for (const v of monthUsed.values()) total += v;
+    for (const m of meters.values()) {
+      const s = m.snapshot();
+      // used = shared day total + unsent; only the unsent part is not in monthUsed yet.
+      total += Math.max(0, s.used - (lastTotals?.day === s.day ? (lastTotals.byNetwork.get(s.network) ?? 0) : 0));
+    }
+    return total;
+  }
+
+  /** Monthly allocation: warning at 80%, pause at 100%, and a warning when far ahead of the pro-rata line. */
+  function evaluateMonth(): void {
+    if (allocation === 0) return;
+    rollMonth();
+    const used = monthTotal();
+    const fmt = (n: number) => n.toLocaleString("en-US");
+    if (!monthWarned && used >= allocation * 0.8) {
+      monthWarned = true;
+      log.warn(`[budget] Register: ${fmt(used)} of ${fmt(allocation)} CU of the monthly allocation spent (${Math.round((used / allocation) * 100)}%) — every Register chain pauses at 100%`);
+    }
+    if (!monthPaused && used >= allocation) {
+      monthPaused = true;
+      log.error(`[budget] Register: monthly CU allocation reached (${fmt(used)} of ${fmt(allocation)}) — every Register chain paused until ${new Date(nextUtcMonth(now())).toISOString()}`);
+    }
+    const start = Date.parse(`${month}-01T00:00:00Z`);
+    const elapsed = (now() - start) / (nextUtcMonth(now()) - start);
+    const proRata = allocation * elapsed;
+    const today = utcDay(now());
+    if (!monthPaused && paceWarnedOn !== today && used > allocation * 0.1 && used > proRata * 1.5) {
+      paceWarnedOn = today;
+      log.warn(`[budget] Register: ${fmt(used)} CU spent this month, ${(used / proRata).toFixed(1)}× the pro-rata ${fmt(Math.round(proRata))} of the ${fmt(allocation)} allocation — at this pace the month runs out early`);
+    }
+  }
   let stopped = false;
   let inflight: Promise<boolean> | null = null;
 
   function meter(network: string): CuMeter {
     let m = meters.get(network);
     if (!m) {
-      m = createCuMeter({ network, dailyBudget: budgetFor(network), now, log, keepPastDays: !!store });
+      m = createCuMeter({ network, dailyBudget: budgetFor(network), now, log, keepPastDays: !!store, monthPause });
       meters.set(network, m);
       if (lastTotals) m.setShared(lastTotals.day, lastTotals.byNetwork.get(network) ?? 0, true);
     }
@@ -356,11 +437,14 @@ export function createBudgetRegistry(
     try {
       const totals = await store.add(day, rows);
       const byNetwork = new Map(totals.map((t) => [t.network, t]));
+      rollMonth();
+      monthUsed.clear();
       for (const t of totals) monthUsed.set(t.network, t.monthCu);
       lastTotals = { day, byNetwork: new Map(totals.map((t) => [t.network, t.dayCu])) };
       for (const m of meters.values()) m.setShared(day, byNetwork.get(m.network)?.dayCu ?? 0, true);
       if (failing) log.info(`[budget] shared CU counter reachable again; ${rows.length} pending row(s) sent`);
       failing = null;
+      evaluateMonth();
       return true;
     } catch (error) {
       for (const t of taken) t.m.restorePending(t.rows);
@@ -372,6 +456,12 @@ export function createBudgetRegistry(
       }
       return false;
     }
+  }
+
+  function monthSnapshot(): MonthSnapshot {
+    const resumesAt = monthPause();
+    const used = monthTotal();
+    return { month, allocation, used, percent: allocation > 0 ? Math.round((used / allocation) * 1000) / 10 : null, paused: !!resumesAt, resumesAt };
   }
 
   /** Sends the unsent deltas and refreshes the shared totals. Concurrent calls share one request. */
@@ -403,12 +493,19 @@ export function createBudgetRegistry(
     monthUsed(network: string): number | null {
       return monthUsed.get(network) ?? null;
     },
+    /** The Register's monthly allocation and how much of it is spent (all chains, all replicas). */
+    month: monthSnapshot,
     /**
      * For /health: the day's counters read from the shared table (all
      * replicas, per method), with each chain's budget and pause state. Falls
      * back to this replica's memory when the table cannot be read.
      */
-    async health(): Promise<{ source: "database" | "memory"; day: string; chains: (BudgetSnapshot & { monthUsed: number | null })[] }> {
+    async health(): Promise<{
+      source: "database" | "memory";
+      day: string;
+      month: MonthSnapshot;
+      chains: (BudgetSnapshot & { monthUsed: number | null })[];
+    }> {
       const day = utcDay(now());
       const local = new Map([...meters.values()].map((m) => [m.network, m.snapshot()]));
       let rows: CuRow[] | null = null;
@@ -420,7 +517,8 @@ export function createBudgetRegistry(
           rows = null;
         }
       }
-      if (!rows) return { source: "memory", day, chains: [...local.values()].map((s) => ({ ...s, monthUsed: monthUsed.get(s.network) ?? null })) };
+      const monthNow = monthSnapshot();
+      if (!rows) return { source: "memory", day, month: monthNow, chains: [...local.values()].map((s) => ({ ...s, monthUsed: monthUsed.get(s.network) ?? null })) };
       const networks = new Set([...local.keys(), ...rows.map((r) => r.network)]);
       const chains = [...networks].sort().map((network) => {
         const mine = rows!.filter((r) => r.network === network);
@@ -435,6 +533,7 @@ export function createBudgetRegistry(
           used,
           percent: budget > 0 ? Math.round((used / budget) * 1000) / 10 : null,
           paused: snap?.paused ?? false,
+          pausedBy: snap?.pausedBy ?? null,
           resumesAt: snap?.resumesAt ?? null,
           persisted: true,
           calls: mine.reduce((a, r) => a + r.calls, 0),
@@ -442,7 +541,7 @@ export function createBudgetRegistry(
           monthUsed: monthUsed.get(network) ?? null,
         };
       });
-      return { source: "database", day, chains };
+      return { source: "database", day, month: monthNow, chains };
     },
   };
 }

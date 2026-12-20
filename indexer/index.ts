@@ -24,6 +24,7 @@ import { createChainTick, runChainLoop, type ChainParticipant } from "./chain-lo
 import { createBudgetRegistry, meteredFetch, meteredJsonRpc, rpcMethods } from "./cu-budget";
 import { createJsonRpc } from "./exchange-rpc";
 import { createLease, type Lease } from "./lease";
+import { describeEnvelope, envelope } from "./cu-plan";
 
 // Entry point: wires the core (indexer.ts) to the real dependencies (Alchemy
 // RPC, Supabase, the real clock) and runs the loop.
@@ -41,8 +42,11 @@ const sharedRpcs = new Map<string, SharedEvmRpc>();
 // (fetch) and the Exchange's JSON-RPC.
 // The count is shared by every replica through indexer_cu_usage (migration
 // 018), flushed every 10 s and at shutdown; nothing is written in a dry run.
+// Daily budgets and the Register's monthly allocation both come from the
+// team's monthly envelope (cu-plan.ts).
 const budgets = createBudgetRegistry((network) => chainProfile(network as IndexedNetwork).dailyCuBudget, {
   store: config.dryRun ? undefined : db.cuStore,
+  monthlyAllocation: envelope().allocation,
 });
 
 function evmProvider(network: string, rpcUrl: string, chainId: number): ethers.JsonRpcProvider {
@@ -325,6 +329,7 @@ async function loop(): Promise<void> {
     void budgets.run();
   }
   for (const line of describeProfiles()) console.log(`[indexer] ${line}`);
+  console.log(describeEnvelope());
   await indexer.start();
   if (solanaIndexer) {
     await solanaIndexer.start();

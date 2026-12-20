@@ -332,7 +332,10 @@ every tick, so the interval stays at the base.
   per network while someone keeps the page open. That is at most 2,880 × 20 = 57.6k/day per
   network, and it is charged to the same budget (E).
 
-### F2. Default daily budgets
+### F2. Default daily budgets (R1; superseded by G)
+
+These were R1's first defaults. R1b replaced them with budgets derived from the monthly
+envelope (G), so that a busy testnet day does not pause a chain.
 
 | Profile | Chain | Budget | Expected | Headroom |
 |---|---|---|---|---|
@@ -398,3 +401,54 @@ On testnet keep plain polling for now. Push would save at most the idle 57.6k CU
 (about $0.90 a month), HyperEVM testnet has no documented WebSocket endpoint, and the budget
 already caps a runaway. The trigger is worth building when the first chain moves to mainnet,
 because that is where polling at 4 s would cost $130 – $250 a month.
+
+## G. Budgets from the monthly envelope (R1b, `cu-plan.ts`)
+
+**The envelope.** The Alchemy plan gives 50M CU per month to the whole team: the Register
+indexer, the Niara Wallet and, later, the Exchange engine (a separate service). Reserves come
+off first:
+
+| | CU per month | Why |
+|---|---|---|
+| Envelope | 50,000,000 | the plan (`CU_MONTHLY_ENVELOPE`) |
+| − Niara Wallet | 5,000,000 | the dashboard shows about 0.04M over Dec 1–19 (48.08M total − 48.04M Register), about 0.07M a month; reserved about 70× for growth (`CU_RESERVE_WALLET`) |
+| − Exchange engine | 15,000,000 | not deployed yet, workload unknown; reserved generously (`CU_RESERVE_EXCHANGE_ENGINE`) |
+| − Safety margin | 5,000,000 | up to 10 s of unflushed charges per replica, methods Alchemy prices differently than our table, local runs with the same key (`CU_RESERVE_SAFETY`) |
+| **= Register allocation** | **25,000,000** | about 806k CU a day on average, every chain and replica |
+
+**The busy day.** Simulation agents produce an event every few seconds. Modelled as one event
+every 5 s on every source of the chain, each in its own block or transaction (no caching
+between events). The poll then stays at its 30 s base all day:
+
+| Chain | Polling: 2,880 ticks × CU per tick | Events: 17,280 × CU per event | Busy day | Daily budget = min(1.5 × busy day, 25M / 5) | Busy day / budget |
+|---|---|---|---|---|---|
+| Sepolia (Register) | × 70 = 201,600 | × 20 (`eth_getBlockByNumber`) = 345,600 | 547,200 | 850,000 | 64% |
+| Base Sepolia, Robinhood, HyperEVM, Tempo (Register + Exchange) | × 150 = 432,000 | × 40 (one block read each side) = 691,200 | 1,123,200 | 1,700,000 | 66% |
+| Solana devnet (Register + Exchange) | × 180 = 518,400 | × 130 (`solana` and `solana-v2` both `getTransaction` 2 × 40, `getAccountInfo` 10, Exchange `getTransaction` 40) = 2,246,400 | 2,764,800 | 4,150,000 | 67% |
+| Every chain at once | | | 7,804,800 | 11,800,000 | |
+
+1.5× keeps a busy day under the 80% warning. The 25M / 5 cap (no chain spends more than a
+fifth of the month in one day) does not bind on testnet. It binds on the `mainnet` profile,
+where 4 s polling makes every busy day exceed 5M (Ethereum, at 12 s: 1.3M).
+
+**Why a monthly guard as well.** Every chain busy at once costs 7.8M CU a day, close to five
+days of the whole team's envelope. No set of daily budgets can let a busy day through and also
+add up to the month. So the Register's monthly allocation is what bounds the team, with
+the shared counter (`indexer_cu_add` returns every chain's month total):
+
+- warning at 80% of 25M, once a month;
+- at 100%, every Register chain pauses until the 1st of the next UTC month. This is the last
+  resort: the Wallet and the Exchange engine keep their reserves;
+- a warning, once a UTC day, when the month's spend is more than 1.5× its pro-rata line. A
+  runaway such as December's HyperEVM 1.26M CU/day stays under its new 1.7M daily budget, but
+  this warning flags it within about a day.
+
+**How much activity fits.** With every chain on Alchemy and idle, the Register spends about
+245k CU a day (F1), 7.6M in a 31-day month, which leaves about 17.4M of the allocation for
+activity. A busy day costs over idle about 0.53M on Sepolia, 1.08M on each EVM chain with an
+Exchange source, and 2.71M on Solana. That is about 16 busy EVM-chain-days, or 6 busy Solana
+days, or 2 days of every chain busy at once, per month, before the monthly guard pauses
+anything. The biggest single cost of a busy Solana day is fetching every Register transaction
+twice (`solana` and `solana-v2` watch the same program). A shared per-tick transaction cache
+would cut that 2,246,400 to about 1,555,200. That is noted for the mainnet work, not needed
+inside this envelope.

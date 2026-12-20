@@ -22,6 +22,8 @@
  * Startup prints the effective values and every override found.
  */
 
+import { derivedDailyBudget } from "./cu-plan";
+
 export type ChainFamily = "ethereum" | "base" | "robinhood" | "hyperevm" | "tempo" | "solana";
 export type ProfileName = "testnet" | "mainnet";
 
@@ -41,40 +43,41 @@ export type ChainProfile = {
    */
   overlapBlocks: number;
   /**
-   * Alchemy CU this process may spend on the chain per UTC day (cu-budget.ts):
-   * a warning at 80%, the chain's polling paused at 100% until the next UTC
-   * day. 0 turns the guard off (the CU are still counted). Sized from the
-   * projection in docs/alchemy-usage.md, F2: several times the expected spend,
-   * so only a runaway hits it.
+   * Alchemy CU the chain may spend per UTC day, all replicas (cu-budget.ts): a
+   * warning at 80%, the chain's polling paused at 100% until the next UTC day.
+   * Derived in cu-plan.ts from the team's monthly envelope: min(1.5 × the
+   * chain's busy-day projection at this profile's poll interval, the Register's
+   * monthly allocation / 5). 0 turns the guard off (the CU are still counted).
    */
   dailyCuBudget: number;
 };
 
-const testnet = (confirmations: number, overlapBlocks: number): ChainProfile => ({
+type ProfileValues = Omit<ChainProfile, "dailyCuBudget">;
+
+const testnet = (confirmations: number, overlapBlocks: number): ProfileValues => ({
   pollIntervalMs: 30_000,
   idleMaxMs: 300_000,
   maxBlockRange: 10_000,
   confirmations,
   overlapBlocks,
-  dailyCuBudget: 100_000,
 });
 
-export const PROFILES: Record<ProfileName, Record<ChainFamily, ChainProfile>> = {
+export const PROFILES: Record<ProfileName, Record<ChainFamily, ProfileValues>> = {
   testnet: {
     ethereum: testnet(5, 12), // 12 s blocks: 1 min of confirmations, ~2.4 min of overlap
     base: testnet(5, 30), // 2 s blocks: 10 s, 1 min
     robinhood: testnet(20, 240), // ~250 ms blocks: 5 s, 1 min
     hyperevm: testnet(2, 60), // ~1 s blocks, HyperBFT one-block finality
     tempo: testnet(2, 120), // ~0.5 s blocks, deterministic finality
-    solana: { ...testnet(0, 0), maxBlockRange: 0, dailyCuBudget: 150_000 },
+    solana: { ...testnet(0, 0), maxBlockRange: 0 },
   },
   mainnet: {
-    ethereum: { pollIntervalMs: 12_000, idleMaxMs: 24_000, maxBlockRange: 10_000, confirmations: 3, overlapBlocks: 12, dailyCuBudget: 750_000 },
-    base: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 10, overlapBlocks: 30, dailyCuBudget: 4_000_000 },
-    robinhood: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 40, overlapBlocks: 240, dailyCuBudget: 4_000_000 },
-    hyperevm: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 2, overlapBlocks: 60, dailyCuBudget: 4_000_000 },
-    tempo: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 2, overlapBlocks: 120, dailyCuBudget: 4_000_000 },
-    solana: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 0, confirmations: 0, overlapBlocks: 0, dailyCuBudget: 5_000_000 },
+    ethereum: { pollIntervalMs: 12_000, idleMaxMs: 24_000, maxBlockRange: 10_000, confirmations: 3, overlapBlocks: 12 },
+    base: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 10, overlapBlocks: 30 },
+    robinhood: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 40, overlapBlocks: 240 },
+    hyperevm: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 2, overlapBlocks: 60 },
+    tempo: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 10_000, confirmations: 2, overlapBlocks: 120 },
+    solana: { pollIntervalMs: 4_000, idleMaxMs: 8_000, maxBlockRange: 0, confirmations: 0, overlapBlocks: 0 },
   },
 };
 
@@ -118,7 +121,7 @@ export function chainProfile(network: IndexedNetwork, env: Env = process.env): C
     maxBlockRange: positive(env, `${p}MAX_BLOCK_RANGE`, base.maxBlockRange),
     confirmations: positive(env, `${p}CONFIRMATIONS`, base.confirmations),
     overlapBlocks: positive(env, `${p}OVERLAP_BLOCKS`, base.overlapBlocks),
-    dailyCuBudget: positive(env, `${p}DAILY_CU_BUDGET`, base.dailyCuBudget),
+    dailyCuBudget: positive(env, `${p}DAILY_CU_BUDGET`, derivedDailyBudget(family, pollIntervalMs, env)),
   };
 }
 
