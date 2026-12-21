@@ -38,6 +38,9 @@ export const ENVELOPE_DEFAULTS = {
   safety: 5_000_000,
 };
 
+/** The Wallet program guard: one 10-CU header read every 10 min (wallet-guard.ts, WALLET_PROGRAM_CHECK_MS). */
+export const WALLET_GUARD_CU_PER_DAY = (86_400_000 / 600_000) * 10;
+
 /** A busy day: one event every this many seconds on every source of the chain. */
 export const BUSY_EVENT_INTERVAL_S = 5;
 /** Daily budget = this × the busy-day projection (keeps a busy day under the 80% warning). */
@@ -50,20 +53,24 @@ export const MAX_DAY_SHARE_DIVISOR = 5;
  * - EVM Register tick: eth_blockNumber 10 + one eth_getLogs 60 (chain-rpc.ts);
  *   Exchange tick: eth_getBlockByNumber("finalized") 20 + eth_getLogs 60.
  * - Solana Register tick: 3 × getSignaturesForAddress 40 (solana, solana-v2,
- *   pmes-solana); Exchange tick: getSlot 20 + getSignaturesForAddress 40.
+ *   pmes-solana) + the Niara Wallet source's getSignaturesForAddress 40;
+ *   Exchange tick: getSlot 20 + getSignaturesForAddress 40.
  * - Per event, worst case (each event in its own block / transaction):
  *   EVM eth_getBlockByNumber 20 for a Register event (Sepolia v1 ledger, v2 ETR)
  *   and 20 for an Exchange settlement; Solana: solana and solana-v2 both fetch
- *   the transaction (2 × getTransaction 40) plus one getAccountInfo 10, and the
- *   Exchange one getTransaction 40.
+ *   the transaction (2 × getTransaction 40) plus one getAccountInfo 10, the
+ *   Exchange one getTransaction 40, and the Wallet one getTransaction 40.
+ * - Fixed per day: the Wallet program guard (wallet-guard.ts), one 10-CU
+ *   getAccountInfo of the ProgramData header every 10 min = 144 × 10 = 1,440.
+ *   (Mint reads, 2 × 10 per new mint per process, are left out: a few a day.)
  */
-export const COST_MODEL: Record<CuFamily, { tick: number; event: number; exchange: boolean }> = {
-  ethereum: { tick: 70, event: 20, exchange: false }, // Sepolia: Register only
-  base: { tick: 70 + 80, event: 20 + 20, exchange: true },
-  robinhood: { tick: 70 + 80, event: 20 + 20, exchange: true },
-  hyperevm: { tick: 70 + 80, event: 20 + 20, exchange: true },
-  tempo: { tick: 70 + 80, event: 20 + 20, exchange: true },
-  solana: { tick: 120 + 60, event: 2 * 40 + 10 + 40, exchange: true },
+export const COST_MODEL: Record<CuFamily, { tick: number; event: number; fixed: number; exchange: boolean }> = {
+  ethereum: { tick: 70, event: 20, fixed: 0, exchange: false }, // Sepolia: Register only
+  base: { tick: 70 + 80, event: 20 + 20, fixed: 0, exchange: true },
+  robinhood: { tick: 70 + 80, event: 20 + 20, fixed: 0, exchange: true },
+  hyperevm: { tick: 70 + 80, event: 20 + 20, fixed: 0, exchange: true },
+  tempo: { tick: 70 + 80, event: 20 + 20, fixed: 0, exchange: true },
+  solana: { tick: 120 + 40 + 60, event: 2 * 40 + 10 + 40 + 40, fixed: WALLET_GUARD_CU_PER_DAY, exchange: true },
 };
 
 function amount(env: Env, name: string, fallback: number): number {
@@ -90,13 +97,13 @@ export function envelope(env: Env = process.env): Envelope {
 }
 
 /** CU of one chain on a busy day at the profile's base poll interval (events found every tick). */
-export function busyDay(family: CuFamily, pollIntervalMs: number): { ticks: number; events: number; polling: number; perEvent: number; total: number } {
+export function busyDay(family: CuFamily, pollIntervalMs: number): { ticks: number; events: number; polling: number; perEvent: number; fixed: number; total: number } {
   const m = COST_MODEL[family];
   const ticks = Math.ceil(86_400_000 / Math.max(1_000, pollIntervalMs));
   const events = Math.ceil(86_400 / BUSY_EVENT_INTERVAL_S);
   const polling = ticks * m.tick;
   const perEvent = events * m.event;
-  return { ticks, events, polling, perEvent, total: polling + perEvent };
+  return { ticks, events, polling, perEvent, fixed: m.fixed, total: polling + perEvent + m.fixed };
 }
 
 /** min(1.5 × busy day, allocation / 5), rounded up to 50k CU. */

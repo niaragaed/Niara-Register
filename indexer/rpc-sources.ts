@@ -35,7 +35,7 @@ export const RPC_SOURCES: RpcSource[] = [
   { sources: "robinhood-testnet-assinaturas, robinhood-testnet-v2", variable: "ROBINHOOD_RPC_URL", network: "robinhood-testnet" },
   { sources: "hyperevm-testnet-assinaturas, hyperevm-testnet-v2", variable: "HYPEREVM_RPC_URL", network: "hyperevm-testnet" },
   { sources: "tempo-testnet-assinaturas, tempo-testnet-v2", variable: "TEMPO_RPC_URL", network: "tempo-testnet" },
-  { sources: "solana-assinaturas, solana-v2, pmes-solana", variable: "SOLANA_RPC_URL", network: "solana-devnet" },
+  { sources: "solana-assinaturas, solana-v2, pmes-solana, wallet-solana-devnet", variable: "SOLANA_RPC_URL", network: "solana-devnet" },
   { sources: "exchange-solana-devnet", variable: "EXCHANGE_SOLANA_RPC_URL", network: "solana-devnet" },
   { sources: "exchange-base-sepolia", variable: "EXCHANGE_BASE_SEPOLIA_RPC_URL", network: "base-sepolia" },
   { sources: "exchange-robinhood-testnet", variable: "EXCHANGE_ROBINHOOD_RPC_URL", network: "robinhood-testnet" },

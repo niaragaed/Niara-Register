@@ -1,0 +1,33 @@
+{
+  "repository": "github.com/niaragaed/niara-wallet",
+  "commit": "b132c8d9f4721e0d6d7cf0c52567df11cc9ecb09",
+  "committedAt": "2026-12-16T14:49:35-03:00",
+  "program": "62hYjowYhyhzWNTxMeoNi4fzABn6LaS3qvGeCfitXYSA",
+  "network": "solana-devnet",
+  "files": [
+    {
+      "path": "indexer/vendor/niara-wallet/niara_wallet.json",
+      "source": "client/idl/niara_wallet.json",
+      "gitBlob": "9df3c8cca2538065dfee1bfc86162da4c431a75e",
+      "sha256": "acbbd894f5f38660329ad2a5b7bc0104edaecfbf7d37df7a13f8a3bf72c835af"
+    },
+    {
+      "path": "indexer/vendor/niara-wallet/program-binaries.json",
+      "source": "app/src/lib/program-binaries.json",
+      "gitBlob": "cdc2aa78c8455336eac7af2d6ae92f33b44e618b",
+      "sha256": "19b5c7e47f1cedb757e8d16d8314403e02d1d708357d02384591975208423ee4"
+    },
+    {
+      "path": "public/wallet/nia-orb.svg",
+      "source": "design/nia-orb.svg",
+      "gitBlob": "7a9e5c14f2456712f15458df992c1607352f216b",
+      "sha256": "9d394758fc7db17395317ca5e79b02890eb713099c4f85922b8586785a2b2f06"
+    },
+    {
+      "path": "public/wallet/nia-orb-icon.svg",
+      "source": "design/nia-orb-icon.svg",
+      "gitBlob": "5da34b7b60b2e9656d8779714616f7f7e127e90f",
+      "sha256": "236d08b96f0d449e8dea65e09f25cae2efde3c72d484720afdec3ed22dec28b7"
+    }
+  ]
+}

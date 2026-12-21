@@ -26,6 +26,9 @@ import { createBudgetRegistry, meteredFetch, meteredJsonRpc, rpcMethods } from "
 import { createJsonRpc } from "./exchange-rpc";
 import { createLease, type Lease } from "./lease";
 import { describeEnvelope, envelope } from "./cu-plan";
+import { loadWalletConfig } from "./wallet-config";
+import { createWalletDb } from "./wallet-db";
+import { createWalletSolanaSource, type WalletSolanaSource } from "./wallet-solana";
 
 // Entry point: wires the core (indexer.ts) to the real dependencies (Alchemy
 // RPC, Supabase, the real clock) and runs the loop.
@@ -327,6 +330,66 @@ async function startV2(): Promise<void> {
   }
 }
 
+/**
+ * Niara Wallet sources (wallet-*.ts): one per chain the Wallet runs on, in that
+ * chain's Register loop (same profile, lease, CU meter and budget guard). A
+ * missing migration 019 or a program the guard does not know only turns the
+ * Wallet source off; the other sources run.
+ */
+const walletSources: { cfg: ReturnType<typeof loadWalletConfig>[number]; source: WalletSolanaSource }[] = [];
+async function startWallet(): Promise<void> {
+  let configs: ReturnType<typeof loadWalletConfig>;
+  try {
+    configs = loadWalletConfig();
+  } catch (error) {
+    console.error("[wallet] configuration refused — Wallet sources off:", (error as Error).message);
+    return;
+  }
+  for (const cfg of configs) {
+    if (!cfg.enabled) {
+      console.log(`[wallet] ${cfg.network}: disabled (${cfg.envPrefix}DISABLED=1)`);
+      continue;
+    }
+    if (!rpcGate.allows(cfg.network, cfg.rpcUrl, cfg.source)) continue;
+    try {
+      const source = createWalletSolanaSource({
+        cfg,
+        rpc: meteredJsonRpc(budgets.meter(cfg.network), createJsonRpc(cfg.rpcUrl)),
+        db: createWalletDb(db.supabase, exchangeDb, { dryRun: config.dryRun }),
+        backoff: config.backoff,
+        sleep,
+      });
+      // Cursor only: the program guard runs when this replica holds the lease (the chain loop's resume), or now in a dry run.
+      await source.start({ guard: config.dryRun });
+      walletSources.push({ cfg, source });
+      console.log(
+        `[wallet] ${cfg.network}: program ${cfg.address} — checkpoint (${cfg.source}) slot ${source.checkpoint}, up to ${cfg.maxTransactionsPerTick} transaction(s) per tick, program guard every ${cfg.guardIntervalMs / 1000}s against the vendored binaries`,
+      );
+      if (config.dryRun) {
+        const r = await source.cycle();
+        console.log(`[dry-run] wallet ${cfg.network}: ${r.transactions} transaction(s), ${r.saved} record(s) would be saved${r.paused ? " (paused by the program guard)" : ""}`);
+      } else {
+        joinChain(
+          cfg.network,
+          {
+            label: cfg.source,
+            start: () => source.start(),
+            async cycle() {
+              const r = await source.cycle();
+              if (r.transactions > 0) console.log(`[wallet] ${cfg.network}: ${r.transactions} transaction(s), ${r.saved} record(s) saved — checkpoint slot ${source.checkpoint}${r.pending > 0 ? `, ${r.pending} listed for the next ticks` : ""}`);
+              return { found: r.transactions, upToDate: true };
+            },
+          },
+          cfg,
+        );
+      }
+    } catch (error) {
+      // E.g. migration 017/019 not applied, or a vendored file that does not match its manifest.
+      console.error(`[wallet] ${cfg.network}: did not start — source off until the next deploy:`, (error as Error).message);
+    }
+  }
+}
+
 async function loop(): Promise<void> {
   logRpcSources();
   for (const line of rpcGate.lines()) console.error(line);
@@ -392,6 +455,7 @@ async function loop(): Promise<void> {
   }
 
   await startV2();
+  await startWallet();
 
   if (config.dryRun) console.log("[indexer] DRY-RUN — nothing will be written to the database");
   console.log(`[indexer] Niara-Register — checkpoints: ${JSON.stringify(indexer.checkpoints)}`);
@@ -537,6 +601,16 @@ if (exchangeConfig.api.enabled && !config.dryRun) {
       indexer: { lease: registerLease.name, holder: registerLease.holder, active: registerLease.isHeld() },
       // Read from the shared counter (all replicas); this replica's memory if the table cannot be read.
       budgets: await budgets.health(),
+      // Niara Wallet sources: the program guard's verdict and the cursor (this replica; "unchecked" on a standby replica).
+      wallet: walletSources.map(({ cfg, source }) => ({
+        network: cfg.network,
+        source: cfg.source,
+        program: cfg.address,
+        paused: !source.guard.open,
+        guard: source.guard.state,
+        checkpoint: source.checkpoint,
+        pending: source.pending,
+      })),
       reorgs: [...sharedRpcs].map(([network, rpc]) => ({
         network,
         overlapBlocks: rpc.overlapBlocks,

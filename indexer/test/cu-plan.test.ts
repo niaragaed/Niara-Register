@@ -77,25 +77,34 @@ async function main() {
     const sol = busyDay("solana", 30_000);
     check(eth.ticks === 2_880 && eth.events === 17_280 && eth.total === 547_200, `Sepolia busy day: 2,880 × 70 + 17,280 × 20 = 547,200 CU (${eth.total})`);
     check(hyper.total === 1_123_200, `HyperEVM busy day (Register + Exchange): 2,880 × 150 + 17,280 × 40 = 1,123,200 CU (${hyper.total})`);
-    check(sol.total === 2_764_800, `Solana busy day: 2,880 × 180 + 17,280 × 130 = 2,764,800 CU (${sol.total})`);
+    check(sol.total === 3_572_640, `Solana busy day (Register + Wallet + Exchange): 2,880 × 220 + 17,280 × 170 + 1,440 (Wallet program guard) = 3,572,640 CU (${sol.total})`);
     check(derivedDailyBudget("ethereum", 30_000, {}) === 850_000, "Sepolia daily budget: 1.5 × 547,200 → 850k");
     for (const f of ["base", "robinhood", "hyperevm", "tempo"] as const) check(derivedDailyBudget(f, 30_000, {}) === 1_700_000, `${f} daily budget: 1.5 × 1,123,200 → 1.7M`);
-    check(derivedDailyBudget("solana", 30_000, {}) === 4_150_000, "Solana daily budget: 1.5 × 2,764,800 → 4.15M");
+    check(derivedDailyBudget("solana", 30_000, {}) === 5_000_000, "Solana daily budget: min(1.5 × 3,572,640, 25M / 5) → 5M (the cap binds)");
     check(derivedDailyBudget("base", 4_000, {}) === 5_000_000, "mainnet (4 s polling): capped at allocation / 5 = 5M");
     check(derivedDailyBudget("hyperevm", 30_000, { CU_RESERVE_EXCHANGE_ENGINE: "40000000", CU_RESERVE_SAFETY: "0" }) === 1_000_000, "a smaller allocation (5M) caps the daily budget at 1M");
     check(chainProfile("tempo-testnet", { PROFILE_TEMPO_DAILY_CU_BUDGET: "123" }).dailyCuBudget === 123, "PROFILE_<FAMILY>_DAILY_CU_BUDGET still overrides");
 
     const all = (Object.keys(NETWORK_FAMILY) as IndexedNetwork[]).map((n) => busyDay(NETWORK_FAMILY[n], 30_000).total);
     const sum = all.reduce((a, b) => a + b, 0);
-    check(sum === 547_200 + 4 * 1_123_200 + 2_764_800, `every chain busy at once: ${sum.toLocaleString("en-US")} CU/day`);
+    check(sum === 547_200 + 4 * 1_123_200 + 3_572_640, `every chain busy at once: ${sum.toLocaleString("en-US")} CU/day`);
   }
 
   // ── a busy testnet day neither warns nor pauses ────────────────────────────────────
   {
-    for (const [network, family, tick, event] of [
-      ["hyperevm-testnet", "hyperevm", ["eth_blockNumber", "eth_getLogs", "eth_getBlockByNumber", "eth_getLogs"], ["eth_getBlockByNumber", "eth_getBlockByNumber"]],
-      ["solana-devnet", "solana", ["getSignaturesForAddress", "getSignaturesForAddress", "getSignaturesForAddress", "getSlot", "getSignaturesForAddress"], ["getTransaction", "getTransaction", "getAccountInfo", "getTransaction"]],
-      ["sepolia", "ethereum", ["eth_blockNumber", "eth_getLogs"], ["eth_getBlockByNumber"]],
+    for (const [network, family, tick, event, fixed] of [
+      ["hyperevm-testnet", "hyperevm", ["eth_blockNumber", "eth_getLogs", "eth_getBlockByNumber", "eth_getLogs"], ["eth_getBlockByNumber", "eth_getBlockByNumber"], []],
+      // Solana: solana, solana-v2, pmes-solana, the Wallet source, then the Exchange (getSlot + its listing);
+      // per event both Register sources' getTransaction, the PDA read, the Exchange's and the Wallet's getTransaction;
+      // the Wallet program guard's header read every 10 min.
+      [
+        "solana-devnet",
+        "solana",
+        ["getSignaturesForAddress", "getSignaturesForAddress", "getSignaturesForAddress", "getSignaturesForAddress", "getSlot", "getSignaturesForAddress"],
+        ["getTransaction", "getTransaction", "getAccountInfo", "getTransaction", "getTransaction"],
+        Array.from({ length: 144 }, () => "getAccountInfo"),
+      ],
+      ["sepolia", "ethereum", ["eth_blockNumber", "eth_getLogs"], ["eth_getBlockByNumber"], []],
     ] as const) {
       const { lines, log } = capture();
       const budget = chainProfile(network, {}).dailyCuBudget;
@@ -103,6 +112,7 @@ async function main() {
       const day = busyDay(family, 30_000);
       for (let i = 0; i < day.ticks; i++) meter.charge([...tick]);
       for (let i = 0; i < day.events; i++) meter.charge([...event]);
+      for (const m of fixed) meter.charge(m);
       const s = meter.snapshot();
       check(s.used === day.total && !s.paused && lines.length === 0, `${network}: a busy day spends ${s.used.toLocaleString("en-US")} of ${budget.toLocaleString("en-US")} CU (${s.percent}%), no warning, no pause`);
     }

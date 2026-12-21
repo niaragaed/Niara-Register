@@ -307,7 +307,7 @@ async function main() {
 
   // ── profile defaults and /health ────────────────────────────────────────────────
   {
-    check(chainProfile("hyperevm-testnet", {}).dailyCuBudget === 1_700_000 && chainProfile("solana-devnet", {}).dailyCuBudget === 4_150_000, "testnet budgets derived from the envelope (cu-plan.ts): 1.7M on HyperEVM, 4.15M on Solana");
+    check(chainProfile("hyperevm-testnet", {}).dailyCuBudget === 1_700_000 && chainProfile("solana-devnet", {}).dailyCuBudget === 5_000_000, "testnet budgets derived from the envelope (cu-plan.ts): 1.7M on HyperEVM, 5M on Solana (Register + Wallet + Exchange, capped at allocation / 5)");
     check(chainProfile("base-sepolia", { NETWORK_PROFILE: "mainnet" }).dailyCuBudget === 5_000_000 && PROFILES.mainnet.base.pollIntervalMs === 4_000, "mainnet budgets capped at allocation / 5 (5M)");
     check(chainProfile("sepolia", { PROFILE_ETHEREUM_DAILY_CU_BUDGET: "0" }).dailyCuBudget === 0, "PROFILE_<FAMILY>_DAILY_CU_BUDGET overrides (0 = off)");
 

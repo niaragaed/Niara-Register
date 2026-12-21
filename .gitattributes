@@ -1,0 +1,5 @@
+# Vendored artifacts are checked by sha256 and git blob id against their source
+# commit (indexer/vendor/niara-wallet/SOURCE.json): keep their bytes exact on
+# every checkout (no CRLF conversion with core.autocrlf=true).
+indexer/vendor/** -text
+public/wallet/*.svg -text
