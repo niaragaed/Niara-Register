@@ -135,6 +135,28 @@ Pick any recent signature and open it on the Solana explorer. The explorer's Wal
 instructions should match the rows by `ix_index`, with `inner_index` −1 for top-level
 instructions. Failed transactions have no row, by design.
 
+### Post-deploy check: the Wallet dry run
+
+Once the indexer has caught up (the checkpoint is at the chain's tip), prove that the
+whole table is what the chain produces. The script re-derives every record from slot 0
+with the deployed code, read-only, and compares it with `wallet_records` read with the
+**public** key (a service-role key in the environment makes it refuse to start):
+
+```powershell
+cd indexer
+$env:SUPABASE_URL = "https://<project>.supabase.co"
+$env:SUPABASE_READ_KEY = "<publishable key>"
+$env:SOLANA_RPC_URL = "https://solana-devnet.g.alchemy.com/v2/<key>"
+npx tsx scripts/wallet-dry-run.ts --max-cu=1000000 --report=wallet-dry-run.json
+```
+
+Expect exit 0 and `FORGED 0 · ALTERED 0 · MISSING 0`. Exit 1 lists the rows to look at;
+3 means the program guard is not open (the deployed binary is not in the vendored list);
+4 means `--max-cu` was reached before the history was complete. The run costs about 40 CU
+per signature plus 20 for the guard, well under the daily cap; it takes no lease and
+writes nothing. `index.ts --dry-run` is not this check: it runs one Wallet cycle only.
+Details: [`../README.md`](../README.md#wallet-dry-run).
+
 ## CU impact
 
 | | Per day |

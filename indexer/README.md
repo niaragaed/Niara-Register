@@ -290,6 +290,7 @@ If the key's Alchemy app restricts networks, enable each network above in the Al
 - **`cu-persist.test.ts`** tests the shared CU counter with an in-memory store that follows `indexer_cu_add`: another replica and a restart continue the same day's count (and pause on the shared total), a flush in flight never double-counts, an unreachable store keeps counting in memory and sends everything once when it is back, deltas from before midnight keep their day, and `/health` reads the table.
 - **`cu-budget.test.ts`** tests the daily CU budget with an injected clock: CU per method, the 80% warning, the pause at 100% (a paused request never reaches the network), only that chain pausing, resuming on the next UTC day, the wiring into ethers, `@solana/web3.js` and the Exchange JSON-RPC (against a local mock server on 127.0.0.1), and the `/health` fields.
 
+- **`wallet-dry-run.test.ts`** tests the Wallet dry run with a fake RPC and a fake Supabase client that records every call: zero writes of any kind and only `wallet_records` read, the refusal of every service-role key, the RPC refusal without the URL, the whole history over several cycles, `--from-slot`, FORGED / ALTERED / MISSING on crafted cases (and no false alarm on the database's own formats), the CU stop, the closed program guard, and the agent-limit lineage against the live indexer.
 - **`wallet.test.ts`** tests the Niara Wallet source with synthetic transactions built from the vendored IDL by Anchor's own coder (`test/fixtures/wallet`, `scripts/build-wallet-fixtures.mjs`), a mocked RPC and an in-memory database: the vendored files against their sha256, git blob ids and commit; every discriminator recomputed; the decoding of every instruction, owner action, proposal, agent and charge path, CPI, forged event, failed, unknown and truncated case; the program guard (known, unknown, unreadable, header recheck, upgrade, budget errors); the per-tick cap, slot boundary, `until`, idempotency, a restart after a failed cursor write, pause and resume; the category of every kind; and the CU of an idle tick and of the guard.
 - **`solana.test.ts`** tests event decoding and attribution offline (an event forged by another program is ignored), and, only with `SOLANA_TEST_NETWORK=1` and `SOLANA_RPC_URL` set, one cycle against devnet with an in-memory database.
 - **`evm-signatures.test.ts`** tests the additional EVM networks' loop with an in-memory RPC and database: chunks, the confirmation margin, the address filter and resuming after an error.
@@ -309,7 +310,46 @@ Before running, apply `../supabase/schema.sql` and the `../supabase/migrations_0
 
 ### Dry run
 
-`npx tsx index.ts --dry-run` (or `DRY_RUN=1`) reads the chain and the database for real but writes nothing, not even checkpoints. It runs until it catches up with the chain and prints the offerings and the rows it would insert, with a per-offering reconciliation (investments = total at closing = amount to the issuer + fee).
+`npx tsx index.ts --dry-run` (or `DRY_RUN=1`) reads the chain and the database for real but writes nothing, not even checkpoints. The Exchange and Register sources run until they catch up with the chain and print the offerings and the rows they would insert, with a per-offering reconciliation (investments = total at closing = amount to the issuer + fee). The Wallet source runs **one** cycle only (up to `WALLET_SOLANA_MAX_TX_PER_TICK` transactions): it does not catch the Wallet up and says nothing about the rows already in `wallet_records`. For that, use the Wallet dry run below.
+
+#### Wallet dry run
+
+`scripts/wallet-dry-run.ts` re-derives every Wallet record from the whole program history (slot 0, or `--from-slot=N`) with the indexer's own decoder, classifier and source, and compares the result with `wallet_records` read with the public key. It is read-only by construction: the Supabase client is built from `SUPABASE_URL` + `SUPABASE_READ_KEY` only, and the script refuses to start (exit 2) when `SUPABASE_SERVICE_ROLE_KEY` (or any variable named like a service-role key) is set, or when the read key decodes as `role=service_role` or starts with `sb_secret_`; the database object it hands to the source keeps records and cursors in memory, reports "no checkpoint", takes no lease and never touches `registro_checkpoints` or the CU store; the only database call is a `SELECT` on `wallet_records`. Placeholders only below: put your own values, and keep a service-role key out of the shell and out of `.env` for this run.
+
+PowerShell:
+
+```powershell
+cd indexer
+$env:SUPABASE_URL = "https://<project>.supabase.co"
+$env:SUPABASE_READ_KEY = "<publishable key>"
+$env:SOLANA_RPC_URL = "https://solana-devnet.g.alchemy.com/v2/<key>"
+npx tsx scripts/wallet-dry-run.ts --max-cu=1000000 --report=wallet-dry-run.json
+```
+
+bash:
+
+```bash
+cd indexer
+SUPABASE_URL=https://<project>.supabase.co \
+SUPABASE_READ_KEY=<publishable key> \
+SOLANA_RPC_URL=https://solana-devnet.g.alchemy.com/v2/<key> \
+  npx tsx scripts/wallet-dry-run.ts --max-cu=1000000 --report=wallet-dry-run.json
+```
+
+Options: `--max-cu=N` (default 1,000,000, at most the 5,000,000 daily cap; the run stops once the in-memory CU meter reaches it), `--from-slot=N` (start mid-history: only stored rows from that slot are compared, and an agent first seen after it takes its previous limits from `wallet_records`), `--report=<file>.json`. The RPC must be the network's Alchemy endpoint (`rpc-guard.ts`); on a refusal only the reason code and host are printed, never the URL.
+
+Output: one line per derived record (`network signature#ix/inner kind [categories] wallet=… agent=…`), the records per kind, then `FORGED` (in the database, not derived), `ALTERED` (a field differs; the fields are listed) and `MISSING` (derived, not in the database) with their totals, and the CU used.
+
+| Exit | Meaning |
+|---|---|
+| 0 | FORGED = ALTERED = MISSING = 0: the table is exactly what the chain produces |
+| 1 | at least one FORGED, ALTERED or MISSING row |
+| 2 | refused to start: service-role key present, missing Supabase variables, an RPC that is not the Alchemy endpoint of the network, a bad argument |
+| 3 | the program guard is not open (its status and reason are printed); nothing was read |
+| 4 | `--max-cu` reached before the history was complete; nothing was compared |
+| 5 | unexpected error (RPC or database) |
+
+What it proves: the rows in `wallet_records` are exactly those the vendored decoder derives from the finalized chain today, row by row and field by field (amounts, dates, agent, Nia-Orb sides, kinds, categories, `details`, `args`, `accounts`, `events`). It does not prove the decoder is right (that is `test/wallet.test.ts` against the IDL's own coder) and it compares failed transactions only by their absence (they have no row).
 
 ### Backfilling `dados`
 
