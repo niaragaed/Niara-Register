@@ -1,7 +1,6 @@
-// Builds the Niara Wallet decoding fixtures (test/fixtures/wallet/transactions.json and
-// test/fixtures/wallet/accounts.json) with Anchor's own Borsh coder (@anchor-lang/core, the version
-// niara-wallet pins) from the vendored IDL, so the indexer's decoder is checked against an encoder
-// that is not its own.
+// Builds the Niara Wallet decoding fixtures (test/fixtures/wallet/transactions.json) with Anchor's
+// own Borsh coder (@anchor-lang/core, the version niara-wallet pins) from the vendored IDL, so the
+// indexer's decoder is checked against an encoder that is not its own.
 //
 // Every fixture is SYNTHETIC: deterministic keys and signatures derived from labels, never sent to any
 // chain. The test (test/wallet.test.ts) reads only the committed JSON: it never touches niara-wallet's
@@ -401,45 +400,6 @@ cpiCase("expire_delegation", "expire_delegation", {}, { delegation: key("delegat
   add("truncated_logs", "log cut after the first event", tx, [{ ixIndex: 0, innerIndex: -1, instruction: "execute", args: normArgs("execute", args), events: [{ name: events[0].name, fields: normEvent(events[0].name, events[0].fields), via: "log" }] }]);
 }
 
-// ── Wallet accounts: 313, 534 and 806 bytes ─────────────────────────────────────
-const walletDisc = Buffer.from(idl.accounts.find((a) => a.name === "Wallet").discriminator);
-const passkeys = [{ pubkey: p256("alice"), credential_id_hash: sha("credential alice") }];
-const u64 = (n) => new BN(n).toArrayLike(Buffer, "le", 8);
-const i64 = (n) => new BN(n).toTwos(64).toArrayLike(Buffer, "le", 8);
-const vec = (items) => Buffer.concat([Buffer.from(new Uint32Array([items.length]).buffer), ...items]);
-const pad = (b, n) => Buffer.concat([b, Buffer.alloc(n - b.length)]);
-const passkeyBytes = passkeys.map((p) => coder.types.encode("Passkey", p));
-const legacy = pad(Buffer.concat([walletDisc, alice.id, vec(passkeyBytes), u64(4), Buffer.from([alice.bump])]), 313);
-const dayCounter = pad(
-  Buffer.concat([walletDisc, alice.id, vec(passkeyBytes), u64(5), Buffer.from([alice.bump]), Buffer.from([2]), i64(20440), u64(1_000_000_000), u64(1), vec([Buffer.concat([usdc.toBuffer(), u64(100_000_000), u64(3)])])]),
-  534,
-);
-const window = { entries: [0, 1, 2, 3].map(() => ({ at: new BN(0), amount: new BN(0) })) };
-const current = pad(
-  await coder.accounts.encode("Wallet", {
-    id: alice.id,
-    passkeys,
-    nonce: new BN(6),
-    bump: alice.bump,
-    approval_threshold: 2,
-    sol_daily_allowance: new BN(1_000_000_000),
-    sol_window: window,
-    allowances: [{ mint: usdc, amount: new BN(100_000_000), window }],
-  }),
-  806,
-);
-const accounts = {
-  address: alice.pda.toBase58(),
-  layouts: [
-    { size: 313, base64: legacy.toString("base64"), expect: { layout: 313, nonce: "4", approvalThreshold: 1, solDailyAllowance: "0", allowances: [] } },
-    { size: 534, base64: dayCounter.toString("base64"), expect: { layout: 534, nonce: "5", approvalThreshold: 2, solDailyAllowance: "1000000000", allowances: [{ mint: usdc.toBase58(), amount: "100000000" }] } },
-    { size: 806, base64: current.toString("base64"), expect: { layout: 806, nonce: "6", approvalThreshold: 2, solDailyAllowance: "1000000000", allowances: [{ mint: usdc.toBase58(), amount: "100000000" }] } },
-  ],
-  id: alice.id.toString("hex"),
-  passkeys: passkeys.map((p) => ({ pubkey: p.pubkey.toString("hex"), credential_id_hash: p.credential_id_hash.toString("hex") })),
-};
-for (const l of accounts.layouts) if (Buffer.from(l.base64, "base64").length !== l.size) throw new Error(`layout ${l.size}: built ${Buffer.from(l.base64, "base64").length} bytes`);
-
 const header = {
   note: "SYNTHETIC fixtures: deterministic keys and signatures, never on any chain. Built by scripts/build-wallet-fixtures.mjs with Anchor's Borsh coder from the vendored IDL.",
   encoder: `@anchor-lang/core ${anchorPkg.version}`,
@@ -449,5 +409,4 @@ const header = {
 };
 mkdirSync(new URL("../test/fixtures/wallet/", import.meta.url), { recursive: true });
 writeFileSync(new URL("../test/fixtures/wallet/transactions.json", import.meta.url), `${JSON.stringify({ ...header, cases }, null, 1)}\n`);
-writeFileSync(new URL("../test/fixtures/wallet/accounts.json", import.meta.url), `${JSON.stringify({ ...header, ...accounts }, null, 1)}\n`);
-console.log(`${cases.length} transaction fixtures, 3 account layouts — ${header.encoder}, IDL ${idlEntry.sha256.slice(0, 12)}`);
+console.log(`${cases.length} transaction fixtures — ${header.encoder}, IDL ${idlEntry.sha256.slice(0, 12)}`);

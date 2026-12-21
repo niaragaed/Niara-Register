@@ -8,7 +8,6 @@
  * - every instruction, event and account discriminator recomputed from its name;
  * - decoding: every fixture (17 owner actions, 2 proposals, agent and charge paths, config,
  *   several instructions and a CPI, forged events, failed, unknown, truncated logs);
- * - Wallet accounts of 313, 534 and 806 bytes, and what is refused;
  * - the program guard: known / unknown / unreadable, the 45-byte header recheck, an upgrade, budget errors;
  * - the source: per-tick cap and slot boundary, kept backlog, `until`, failed signatures skipped,
  *   idempotency, restart after a failed cursor write, pause and resume by the guard, mint metadata;
@@ -29,7 +28,7 @@ import type { SignatureInfo } from "../solana-cursor";
 import { classifyTransaction, isRenewal, TESTNET_NETWORKS, WALLET_CATEGORIES, type AgentLimits, type WalletRecordRow } from "../wallet-classify";
 import { loadWalletConfig, WALLET_DEPLOYMENTS, type WalletSourceConfig } from "../wallet-config";
 import { createWalletDb, walletTableError, type WalletDb } from "../wallet-db";
-import { createWalletDecoder, decodeWalletAccount, WALLET_LAYOUTS, type RawWalletTransaction } from "../wallet-decode";
+import { createWalletDecoder, type RawWalletTransaction } from "../wallet-decode";
 import { createProgramGuard, parseProgramDataHeader, PROGRAM_DATA_HEADER, trimPadding, UPGRADEABLE_LOADER, vendoredBinaries, type ProgramGuard } from "../wallet-guard";
 import { anchorDiscriminator, readManifest, readVendored, sha256Hex, walletIdl } from "../wallet-idl";
 import { createWalletSolanaSource, decodeMetaplexSymbol } from "../wallet-solana";
@@ -60,12 +59,6 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURES = join(HERE, "fixtures", "wallet");
 type Case = { name: string; description: string; tx: RawWalletTransaction; expect: unknown[] };
 const txFixtures = JSON.parse(readFileSync(join(FIXTURES, "transactions.json"), "utf8")) as { idl: { commit: string; sha256: string }; program: string; cases: Case[] };
-const accFixtures = JSON.parse(readFileSync(join(FIXTURES, "accounts.json"), "utf8")) as {
-  idl: { commit: string; sha256: string };
-  address: string;
-  id: string;
-  layouts: { size: number; base64: string; expect: Record<string, unknown> }[];
-};
 const caseOf = (name: string) => {
   const c = txFixtures.cases.find((x) => x.name === name);
   if (!c) throw new Error(`fixture ${name} missing`);
@@ -93,7 +86,6 @@ function recordingLog() {
   }
   const idlEntry = manifest.files.find((f) => f.source === "client/idl/niara_wallet.json")!;
   check(txFixtures.idl.sha256 === idlEntry.sha256 && txFixtures.idl.commit === manifest.commit, "transaction fixtures were built from this IDL and commit");
-  check(accFixtures.idl.sha256 === idlEntry.sha256 && accFixtures.idl.commit === manifest.commit, "account fixtures were built from this IDL and commit");
   {
     const tampered = { ...manifest, files: manifest.files.map((f) => (f.source === "client/idl/niara_wallet.json" ? { ...f, sha256: "00".repeat(32) } : f)) };
     throws(() => readVendored("niara_wallet.json", tampered), /sha256/i, "a vendored file whose hash differs from the manifest is refused");
@@ -132,24 +124,6 @@ function recordingLog() {
     tx.meta!.logMessages = [...(tx.meta!.logMessages ?? []), `Program ${txFixtures.program} invoke [1]`, `Program ${txFixtures.program} success`];
     const r = decoder.decodeTransaction(tx);
     check(r.logEventsDropped && r.invocations.length === 1 && r.invocations[0].events.length === 0, "misaligned log frames: the instruction is kept, its log events are dropped and flagged");
-  }
-
-  // ── Wallet account layouts ───────────────────────────────────────────────
-  check(WALLET_LAYOUTS.legacy === 313 && WALLET_LAYOUTS.dayCounter === 534 && WALLET_LAYOUTS.current === 806, "layouts 313 / 534 / 806");
-  for (const l of accFixtures.layouts) {
-    const data = Buffer.from(l.base64, "base64");
-    check(data.length === l.size, `layout ${l.size}: fixture size`);
-    const w = decodeWalletAccount(data, accFixtures.address);
-    const picked = Object.fromEntries(Object.keys(l.expect).map((k) => [k, (w as unknown as Record<string, unknown>)[k]]));
-    check(isDeepStrictEqual(picked, l.expect) && w.id === accFixtures.id && w.passkeys.length === 1, `layout ${l.size}: ${JSON.stringify(l.expect)}`);
-  }
-  {
-    const current = Buffer.from(accFixtures.layouts.find((l) => l.size === 806)!.base64, "base64");
-    throws(() => decodeWalletAccount(Buffer.concat([current, Buffer.alloc(10)])), /not one of the 313, 534 or 806/, "another size is refused");
-    const wrongDisc = Buffer.from(current);
-    wrongDisc[0] ^= 0xff;
-    throws(() => decodeWalletAccount(wrongDisc), /discriminator/, "another account type is refused");
-    throws(() => decodeWalletAccount(current, PublicKey.default.toBase58()), /PDA|address/i, "an address that is not the wallet's PDA is refused");
   }
 
   // ── program guard ────────────────────────────────────────────────────────

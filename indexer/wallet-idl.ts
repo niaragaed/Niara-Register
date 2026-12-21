@@ -88,7 +88,7 @@ export type Idl = {
 export type Decoded = null | boolean | number | string | Decoded[] | { [key: string]: Decoded };
 
 /** Borsh reader over one buffer; every read is bounds-checked. */
-export class BorshReader {
+class BorshReader {
   offset = 0;
   constructor(readonly buf: Buffer) {}
   private need(n: number): void {
@@ -211,14 +211,15 @@ export function createIdlDecoder(idl: Idl) {
     return out;
   }
 
-  function decodeType(data: Buffer, name: string, what: string, exact = true): Decoded {
+  /** Decodes the defined type `name` (an event's fields) and requires the data to end exactly there. */
+  function decodeType(data: Buffer, name: string, what: string): Decoded {
     const r = new BorshReader(data);
     const out = readDefined(r, name);
-    if (exact && r.remaining !== 0) throw new Error(`${what}: ${r.remaining} trailing byte(s)`);
+    if (r.remaining !== 0) throw new Error(`${what}: ${r.remaining} trailing byte(s)`);
     return out;
   }
 
-  return { read, readDefined, decodeFields, decodeType };
+  return { decodeFields, decodeType };
 }
 
 // ── the vendored Niara Wallet IDL ─────────────────────────────────────────────────
