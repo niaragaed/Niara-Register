@@ -1,4 +1,4 @@
-import type { EvmExchangeConfig } from "./exchange-config";
+import type { EvmExchangeConfig, SettlementContract } from "./exchange-config";
 import type { ExchangeDb, SettlementRow } from "./exchange-db";
 import {
   decodeErc20Decimals,
@@ -19,9 +19,21 @@ import { isRateLimit, withBackoff, type BackoffOptions } from "./rate-limit";
  * Each cycle scans from the stored cursor up to the safe head: the RPC's
  * `finalized` block, or latest − confirmations where the tag is not supported
  * (or the network is configured for depth). One eth_getLogs per range covers
- * NiaraSettlement's `Settled` and the CashbackDistributor's `FeeRecorded`
- * (topic0 OR filter, both addresses). The cursor is saved after each range, so
- * a stop in the middle resumes there.
+ * `Settled` from every NiaraSettlement of the network that still needs those
+ * blocks and the CashbackDistributor's `FeeRecorded` (topic0 OR filter, one
+ * address array). The cursors are saved after each range, so a stop in the
+ * middle resumes there.
+ *
+ * Several settlement contracts (cfg.settlements: the retired one and its
+ * redeploy, R2): each has its own checkpoint, `exchange-<network>@<address>`
+ * = the last block read from it, and is read only between its start block and
+ * its optional end block. The network cursor (`exchange-<network>`, what the
+ * API's lag and a rollback read) is the lowest checkpoint among the contracts
+ * still being read, so every block below it was read for every contract. A
+ * contract added later than its start block is read from its start block in
+ * the same ranges (only it and the distributor are asked for blocks the others
+ * already covered): no gap at the switch, and the unique
+ * (network, tx_hash, log_index) key keeps a re-read from duplicating a row.
  *
  * Backfill throughput: one cycle keeps fetching ranges until the cursor is
  * within the finality depth of the head, `cycleBudgetMs` is spent, or the
@@ -36,6 +48,11 @@ import { isRateLimit, withBackoff, type BackoffOptions } from "./rate-limit";
 
 /** Doublings happen after this many consecutive successful ranges. */
 const GROW_AFTER = 3;
+
+/** registro_checkpoints.fonte of one settlement contract of a network. */
+export function contractSource(source: string, address: string): string {
+  return `${source}@${address.toLowerCase()}`;
+}
 
 /** Safe head: the RPC's `finalized` block, or latest − confirmations. Shared with the API's lag figure. */
 export async function readSafeHead(
@@ -72,7 +89,11 @@ export function createEvmSettlementSource(deps: {
   const net = <T,>(fn: () => Promise<T>, context: string) => withBackoff(fn, `exchange ${cfg.network}: ${context}`, options);
   const hex = (n: number) => `0x${n.toString(16)}`;
 
+  /** Network cursor: every contract has been read up to here (or is retired below it). */
   let cursor = 0;
+  /** Per contract: the last block read from it. */
+  const covered = new Map<string, number>();
+  const contracts = cfg.settlements;
   let lastHead = 0;
   const controller = createChunkController({ min: cfg.minBlockRange, max: cfg.maxBlockRange, growAfter: GROW_AFTER });
   let chunks = 0;
@@ -80,8 +101,44 @@ export function createEvmSettlementSource(deps: {
   let warnedNoFinalizedTag = false;
   const tokens = new Map<string, { symbol: string | null; decimals: number }>();
 
+  const coveredOf = (c: SettlementContract) => covered.get(c.address)!;
+  /** Still to be read: open-ended, or not yet read up to its end block. */
+  const pending = () => contracts.filter((c) => c.endBlock === null || coveredOf(c) < c.endBlock);
+  function networkCursor(): number {
+    const open = pending();
+    if (open.length > 0) return Math.min(...open.map(coveredOf));
+    return Math.max(...contracts.map(coveredOf));
+  }
+  /** Contracts that still need some block of [from, to]: nothing at or below their checkpoint is asked again. */
+  const neededIn = (to: number) => contracts.filter((c) => coveredOf(c) < Math.min(to, c.endBlock ?? Infinity));
+
+  /**
+   * Reads every checkpoint. A contract without one: the pre-R2 address
+   * (EXCHANGE_<P>_SETTLEMENT) resumes from the network cursor, which covered
+   * exactly that address; any other starts at its start block.
+   */
   async function start(): Promise<void> {
-    cursor = await db.readCursor(cfg.source, cfg.startBlock - 1);
+    const stored = await db.readCursor(cfg.source, Number.NaN);
+    const hasNetwork = !Number.isNaN(stored);
+    covered.clear();
+    for (const c of contracts) {
+      const own = await db.readCursor(contractSource(cfg.source, c.address), Number.NaN);
+      let value = c.startBlock - 1;
+      if (!Number.isNaN(own)) value = own;
+      else if (hasNetwork && c.address === cfg.legacySettlement) value = stored;
+      value = Math.max(value, c.startBlock - 1);
+      covered.set(c.address, value);
+      if (Number.isNaN(own) && hasNetwork && value < stored) {
+        console.log(`[exchange] ${cfg.network}: contract ${c.address} has no checkpoint yet: read from block ${c.startBlock} (${stored - value} blocks below the network cursor)`);
+      }
+    }
+    cursor = networkCursor();
+  }
+
+  async function saveCursors(read: SettlementContract[]): Promise<void> {
+    const cursors = [{ source: cfg.source, value: cursor }, ...read.map((c) => ({ source: contractSource(cfg.source, c.address), value: coveredOf(c) }))];
+    if (db.saveCursors) await db.saveCursors(cursors);
+    else for (const c of cursors) await db.saveCursor(c.source, c.value);
   }
 
   function safeHead(): Promise<number> {
@@ -113,10 +170,10 @@ export function createEvmSettlementSource(deps: {
     return new Date(Number(BigInt(b.timestamp)) * 1000).toISOString();
   }
 
-  async function rowsFor(logs: RawLog[]): Promise<SettlementRow[]> {
+  async function rowsFor(logs: RawLog[], read: SettlementContract[]): Promise<SettlementRow[]> {
     const decoded = decodeEvmSettlements(logs, {
       network: cfg.network,
-      settlement: cfg.settlement,
+      settlements: read.map((c) => c.address),
       cashbackDistributor: cfg.cashbackDistributor,
     });
     const times = new Map<number, string>();
@@ -173,16 +230,21 @@ export function createEvmSettlementSource(deps: {
    */
   async function cycle(): Promise<{ saved: number; upToDate: boolean }> {
     const startedAt = now();
+    const open = pending();
+    // Every contract retired and read up to its end block: nothing left to ask the RPC.
+    if (open.length === 0) return { saved: 0, upToDate: true };
     const head = await safeHead();
     lastHead = head;
+    // Only retired contracts left: no block after the last end block is needed.
+    const limit = open.every((c) => c.endBlock !== null) ? Math.min(head, Math.max(...open.map((c) => c.endBlock!))) : head;
     if (progressAt.time === 0) progressAt = { time: startedAt, block: cursor };
     let saved = 0;
-    for (let i = 0; cursor < head && i < cfg.maxRangesPerCycle; i++) {
+    for (let i = 0; cursor < limit && i < cfg.maxRangesPerCycle; i++) {
       if (i > 0 && now() - startedAt >= cfg.cycleBudgetMs) break;
       if (i > 0 && cfg.rangeIntervalMs) await deps.sleep(cfg.rangeIntervalMs);
       const { to, result: logs } = await fetchAdaptive(
         cursor + 1,
-        head,
+        limit,
         (from, toBlock) =>
           net(
             () =>
@@ -190,7 +252,8 @@ export function createEvmSettlementSource(deps: {
                 {
                   fromBlock: hex(from),
                   toBlock: hex(toBlock),
-                  address: [cfg.settlement, cfg.cashbackDistributor],
+                  // One call for every contract that needs these blocks: the CU cost does not grow with the list.
+                  address: [...neededIn(toBlock).map((c) => c.address), cfg.cashbackDistributor],
                   topics: [[SETTLED_TOPIC, FEE_RECORDED_TOPIC]],
                 },
               ]),
@@ -198,17 +261,27 @@ export function createEvmSettlementSource(deps: {
           ),
         { controller, timeoutBackoff: { baseMs: deps.backoff.baseMs, capMs: deps.backoff.capMs }, sleep: deps.sleep, label: `exchange ${cfg.network}: eth_getLogs` },
       );
-      const rows = await rowsFor(logs);
+      const read = neededIn(to);
+      // A Settled only inside its contract's window and above its checkpoint (already stored below it).
+      const window = new Map(read.map((c) => [c.address, c]));
+      const fresh = logs.filter((l) => {
+        const c = window.get(l.address.toLowerCase());
+        if (!c) return l.address.toLowerCase() === cfg.cashbackDistributor;
+        const block = Number(BigInt(l.blockNumber));
+        return block > coveredOf(c) && block >= c.startBlock && block <= (c.endBlock ?? Infinity);
+      });
+      const rows = await rowsFor(fresh, read);
       await db.saveSettlements(rows);
-      await db.saveCursor(cfg.source, to);
-      cursor = to;
+      for (const c of read) covered.set(c.address, Math.max(coveredOf(c), Math.min(to, c.endBlock ?? to)));
+      cursor = networkCursor();
+      await saveCursors(read);
       saved += rows.length;
       for (const r of rows) {
         console.log(`[exchange] ${cfg.network}: settlement ${r.match_id} — ${r.lots} ${r.asset_symbol ?? r.asset_address} — block ${r.block_number} — ${r.tx_hash}`);
       }
-      if (cfg.progressEveryChunks > 0 && ++chunks % cfg.progressEveryChunks === 0 && cursor < head) logProgress(head);
+      if (cfg.progressEveryChunks > 0 && ++chunks % cfg.progressEveryChunks === 0 && cursor < limit) logProgress(limit);
     }
-    return { saved, upToDate: cursor >= head };
+    return { saved, upToDate: cursor >= limit };
   }
 
   return {
@@ -216,6 +289,10 @@ export function createEvmSettlementSource(deps: {
     cycle,
     get cursor() {
       return cursor;
+    },
+    /** Last block read from each settlement contract. */
+    get contracts(): { address: string; covered: number }[] {
+      return contracts.map((c) => ({ address: c.address, covered: coveredOf(c) }));
     },
     get range() {
       return controller.size;

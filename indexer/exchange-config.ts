@@ -9,8 +9,9 @@ import { checkAlchemyRpc, type RpcRefusal } from "./rpc-guard";
  * Where the values come from (read-only sources, see README "Exchange
  * settlements"):
  * - EVM: niara-contracts, `broadcast/Deploy.s.sol/<chainId>/run-latest.json`
- *   (CREATE receipts of NiaraSettlement and CashbackDistributor) and the
- *   "v1 deployments" section of its README.
+ *   (CREATE receipts of NiaraSettlement and CashbackDistributor),
+ *   `broadcast/RedeploySettlement.s.sol/<chainId>/run-latest.json` (the
+ *   redeployed NiaraSettlement) and the "v1 deployments" section of its README.
  * - Solana: niara-exchange-solana, `declare_id!` in programs/niara_exchange/src/lib.rs
  *   and docs/devnet-deploy.md (deploy slot).
  *
@@ -49,9 +50,26 @@ export type EvmExchangeConfig = {
   /** Name of the RPC variable, for the startup lines. */
   rpcVariable: string;
   rpcUrl: string;
+  /**
+   * Every NiaraSettlement of this network, each scanned from its own start
+   * block (and up to its end block when it is retired). From
+   * EXCHANGE_<P>_SETTLEMENTS, or else the single EXCHANGE_<P>_SETTLEMENT +
+   * EXCHANGE_<P>_START_BLOCK (one open-ended entry). Sorted by start block.
+   */
+  settlements: SettlementContract[];
+  /** The contract new trades settle through: the open-ended entry with the latest start (else the last entry). */
   settlement: string;
+  /**
+   * The valid address in EXCHANGE_<P>_SETTLEMENT, even when the list is set:
+   * before R2 it was the only address the network cursor covered, so a
+   * contract without its own checkpoint that matches it resumes from the
+   * network cursor instead of rescanning its history (exchange-evm.ts).
+   */
+  legacySettlement: string | null;
+  /** The variable the contracts came from, for the startup line. */
+  settlementsVariable: string;
   cashbackDistributor: string;
-  /** NiaraSettlement deploy block: the first block scanned when there is no cursor. */
+  /** Lowest start block of `settlements`: the network cursor when there is none. */
   startBlock: number;
   /**
    * "finalized": scan up to the RPC's `finalized` block. "depth": up to
@@ -74,6 +92,16 @@ export type EvmExchangeConfig = {
   pollIntervalMs: number;
   /** Ceiling of the idle backoff (network profile). */
   idleMaxMs: number;
+};
+
+/** One NiaraSettlement address of a network and the blocks it is scanned in. */
+export type SettlementContract = {
+  /** Lowercase. */
+  address: string;
+  /** Deploy block (CREATE receipt): nothing is read from this address below it. */
+  startBlock: number;
+  /** Last block read from this address (a retired contract); null = open-ended. */
+  endBlock: number | null;
 };
 
 export type SolanaExchangeConfig = {
@@ -112,6 +140,38 @@ function num(env: Env, name: string, fallback: number): number {
 const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const BASE58_KEY = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
+/**
+ * EXCHANGE_<P>_SETTLEMENTS: comma-separated `address:startBlock` or
+ * `address:startBlock:endBlock` entries (spaces ignored), e.g.
+ * `0x14C6…0B6F:59342270,0xfDEF…C8dE:73630354`. The end block is optional
+ * and inclusive. Each address at most once.
+ */
+export function parseSettlements(raw: string): { contracts: SettlementContract[] } | { error: string } {
+  const entries = raw.split(",").map((e) => e.trim()).filter(Boolean);
+  if (entries.length === 0) return { error: "no entry" };
+  const contracts: SettlementContract[] = [];
+  for (const [i, entry] of entries.entries()) {
+    const [address, start, end, ...rest] = entry.split(":").map((p) => p.trim());
+    const where = `entry ${i + 1}`;
+    if (rest.length > 0) return { error: `${where}: expected address:startBlock[:endBlock]` };
+    if (!EVM_ADDRESS.test(address ?? "")) return { error: `${where}: not an address` };
+    if (!/^\d+$/.test(start ?? "")) return { error: `${where}: start block is not a block number` };
+    if (end !== undefined && !/^\d+$/.test(end)) return { error: `${where}: end block is not a block number` };
+    const contract = { address: address.toLowerCase(), startBlock: Number(start), endBlock: end === undefined ? null : Number(end) };
+    if (contract.endBlock !== null && contract.endBlock < contract.startBlock) return { error: `${where}: end block before start block` };
+    if (contracts.some((c) => c.address === contract.address)) return { error: `${where}: address listed twice` };
+    contracts.push(contract);
+  }
+  contracts.sort((a, b) => a.startBlock - b.startBlock);
+  return { contracts };
+}
+
+/** The open-ended contract with the latest start block; the last one when every contract is retired. */
+export function currentSettlement(contracts: SettlementContract[]): string {
+  const open = contracts.filter((c) => c.endBlock === null);
+  return (open.length > 0 ? open : contracts).at(-1)?.address ?? "";
+}
+
 function evmNetwork(
   env: Env,
   base: {
@@ -131,12 +191,25 @@ function evmNetwork(
   const missing: string[] = [];
   const rpcUrl = env[`${p}_RPC_URL`] ?? "";
   if (!rpcUrl) missing.push(`${p}_RPC_URL`);
-  const settlement = (env[`${p}_SETTLEMENT`] ?? "").toLowerCase();
-  if (!EVM_ADDRESS.test(settlement)) missing.push(`${p}_SETTLEMENT`);
+  const single = (env[`${p}_SETTLEMENT`] ?? "").toLowerCase();
+  const startRaw = env[`${p}_START_BLOCK`];
+  const legacySettlement = EVM_ADDRESS.test(single) ? single : null;
+  // The list wins when it is set; until then the single address + START_BLOCK keep working.
+  const listRaw = (env[`${p}_SETTLEMENTS`] ?? "").trim();
+  let settlements: SettlementContract[] = [];
+  let settlementsVariable = `${p}_SETTLEMENTS`;
+  if (listRaw) {
+    const parsed = parseSettlements(listRaw);
+    if ("error" in parsed) missing.push(`${p}_SETTLEMENTS (malformed: ${parsed.error})`);
+    else settlements = parsed.contracts;
+  } else {
+    settlementsVariable = `${p}_SETTLEMENT`;
+    if (!legacySettlement) missing.push(`${p}_SETTLEMENT`);
+    if (!startRaw || !/^\d+$/.test(startRaw)) missing.push(`${p}_START_BLOCK`);
+    if (legacySettlement && startRaw && /^\d+$/.test(startRaw)) settlements = [{ address: legacySettlement, startBlock: Number(startRaw), endBlock: null }];
+  }
   const cashbackDistributor = (env[`${p}_CASHBACK_DISTRIBUTOR`] ?? "").toLowerCase();
   if (!EVM_ADDRESS.test(cashbackDistributor)) missing.push(`${p}_CASHBACK_DISTRIBUTOR`);
-  const startRaw = env[`${p}_START_BLOCK`];
-  if (!startRaw || !/^\d+$/.test(startRaw)) missing.push(`${p}_START_BLOCK`);
 
   const finality = env[`${p}_FINALITY`] === "depth" ? "depth" : "finalized";
   // Poll interval, idle backoff and range ceiling: the network profile (profiles.ts).
@@ -152,9 +225,12 @@ function evmNetwork(
     rpcRefusal: rpcUrl ? checkAlchemyRpc(base.network, rpcUrl) : null,
     rpcVariable: `${p}_RPC_URL`,
     rpcUrl,
-    settlement,
+    settlements,
+    settlement: currentSettlement(settlements),
+    legacySettlement,
+    settlementsVariable,
     cashbackDistributor,
-    startBlock: startRaw && /^\d+$/.test(startRaw) ? Number(startRaw) : 0,
+    startBlock: settlements.length > 0 ? Math.min(...settlements.map((c) => c.startBlock)) : 0,
     finality,
     confirmations: num(env, `${p}_CONFIRMATIONS`, base.confirmations),
     maxBlockRange: Math.max(1, num(env, `${p}_MAX_BLOCK_RANGE`, profile.maxBlockRange)),

@@ -125,7 +125,8 @@ export function startExchangeIndexer(deps: {
       );
     } else {
       const source = createEvmSettlementSource({ cfg: s, rpc: rpcOf(s.network, s.rpcUrl), db, backoff: deps.backoff, sleep });
-      console.log(`[exchange] ${s.network}: NiaraSettlement ${s.settlement}, CashbackDistributor ${s.cashbackDistributor}, start block ${s.startBlock}, ${s.finality}`);
+      const contracts = s.settlements.map((c) => `${c.address} from ${c.startBlock}${c.endBlock === null ? "" : ` to ${c.endBlock}`}`).join("; ");
+      console.log(`[exchange] ${s.network}: NiaraSettlement ${contracts} (${s.settlementsVariable}), CashbackDistributor ${s.cashbackDistributor}, ${s.finality}`);
       void run(
         s.network,
         s,

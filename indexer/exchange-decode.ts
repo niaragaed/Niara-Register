@@ -56,8 +56,10 @@ export type RawLog = {
 };
 
 /**
- * Settlements in a set of logs from NiaraSettlement and its CashbackDistributor
- * (one eth_getLogs over both addresses). `Settled` carries no cashback: it is
+ * Settlements in a set of logs from the network's NiaraSettlement contracts
+ * (the retired and the current one: the `Settled` event is the same) and its
+ * CashbackDistributor (one eth_getLogs over every address). Each settlement
+ * keeps the address it was emitted by (`contract`). `Settled` carries no cashback: it is
  * taken from the `FeeRecorded` that `recordFee` emits later in the same
  * transaction, from the configured distributor, for the same asset, payment
  * token and fee. `settle` reverts unless `recordFee` succeeds whenever the fee
@@ -66,9 +68,9 @@ export type RawLog = {
  */
 export function decodeEvmSettlements(
   logs: RawLog[],
-  opts: { network: ExchangeNetwork; settlement: string; cashbackDistributor: string },
+  opts: { network: ExchangeNetwork; settlements: string[]; cashbackDistributor: string },
 ): (DecodedSettlement & { blockNumber: number })[] {
-  const settlement = opts.settlement.toLowerCase();
+  const settlements = new Set(opts.settlements.map((a) => a.toLowerCase()));
   const distributor = opts.cashbackDistributor.toLowerCase();
   const live = logs.filter((l) => !l.removed);
 
@@ -93,7 +95,7 @@ export function decodeEvmSettlements(
 
   const out: (DecodedSettlement & { blockNumber: number })[] = [];
   const settled = live
-    .filter((l) => l.address.toLowerCase() === settlement && l.topics[0] === SETTLED_TOPIC)
+    .filter((l) => settlements.has(l.address.toLowerCase()) && l.topics[0] === SETTLED_TOPIC)
     .sort((a, b) => Number(BigInt(a.blockNumber) - BigInt(b.blockNumber)) || Number(BigInt(a.logIndex) - BigInt(b.logIndex)));
 
   for (const log of settled) {
@@ -125,7 +127,7 @@ export function decodeEvmSettlements(
       logIndex,
       blockNumber: Number(BigInt(log.blockNumber)),
       matchId: (parsed.args.matchId as string).slice(2).toLowerCase(),
-      contract: settlement,
+      contract: log.address.toLowerCase(),
       asset,
       payment,
       buyer: (parsed.args.buyer as string).toLowerCase(),

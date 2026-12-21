@@ -131,7 +131,7 @@ const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
   const receipt = fixture<{ logs: RawLog[]; blockHash: string; blockNumber: string }>("base-sepolia-settle-receipt.raw.json");
   const block = fixture<{ hash: string; number: string; timestamp: string }>("base-sepolia-settle-block.raw.json");
   check(block.hash === receipt.blockHash && block.number === receipt.blockNumber, "block fixture is the receipt's block");
-  const opts = { network: "base-sepolia" as const, settlement: SETTLEMENT, cashbackDistributor: DISTRIBUTOR };
+  const opts = { network: "base-sepolia" as const, settlements: [SETTLEMENT], cashbackDistributor: DISTRIBUTOR };
   const [b1, ...moreB] = decodeEvmSettlements(receipt.logs, opts);
   check(Boolean(b1) && moreB.length === 0, "one Settled in the receipt");
   check(b1.txHash === "0x1afcbb05c0317704200ea6ee1a114ad6c59f636137ceee24382eef4cb700b85d" && b1.logIndex === 8 && b1.blockNumber === 62176172, "tx, log index 8, block 62176172");
@@ -244,9 +244,11 @@ const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
   check(row.block_time === "2026-11-22T14:18:23.000Z" && row.block_number === 62176172 && row.slot === null, "block time from the block");
   const again = createEvmSettlementSource({ cfg: { ...baseCfg }, rpc: evmRpc, db: m1.db, backoff, sleep });
   m1.cursors.set("exchange-base-sepolia", 62175999);
+  m1.cursors.set(`exchange-base-sepolia@${SETTLEMENT.toLowerCase()}`, 62175999);
+  const getLogsBefore = calls.filter((c) => c === "eth_getLogs").length;
   await again.start();
   await again.cycle();
-  check(m1.rows.size === 1, "re-scan: idempotent, no duplicate");
+  check(calls.filter((c) => c === "eth_getLogs").length > getLogsBefore && m1.rows.size === 1, "re-scan: idempotent, no duplicate");
   finalizedTag = false;
   const m2 = memory();
   const depth = createEvmSettlementSource({ cfg: { ...baseCfg, maxBlockRange: 100 }, rpc: evmRpc, db: m2.db, backoff, sleep });
@@ -305,7 +307,7 @@ const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
   };
   const m8 = memory();
   const saves: number[] = [];
-  const db8: ExchangeDb = { ...m8.db, saveCursor: async (src, v) => { saves.push(v); await m8.db.saveCursor(src, v); } };
+  const db8: ExchangeDb = { ...m8.db, saveCursor: async (src, v) => { if (src === "exchange-base-sepolia") saves.push(v); await m8.db.saveCursor(src, v); } };
   const alchemyCfg = { ...baseCfg, maxBlockRange: 10000 };
   const viaAlchemy = createEvmSettlementSource({ cfg: alchemyCfg, rpc: alchemyRpc, db: db8, backoff, sleep });
   await viaAlchemy.start();
@@ -315,7 +317,11 @@ const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
   check(m8.rows.size === 1, "the settlement inside the scanned blocks is stored");
   // The learned 10-block ceiling lives only in the process: the database holds the cursor and
   // nothing else about ranges, so a restart on another RPC (public, 50000) starts at the configured size.
-  check([...m8.cursors.keys()].join() === "exchange-base-sepolia" && typeof m8.cursors.get("exchange-base-sepolia") === "number", "the only thing persisted for the source is its cursor (no range, no limit)");
+  check(
+    [...m8.cursors.keys()].sort().join() === `exchange-base-sepolia,exchange-base-sepolia@${SETTLEMENT.toLowerCase()}` &&
+      m8.cursors.get(`exchange-base-sepolia@${SETTLEMENT.toLowerCase()}`) === m8.cursors.get("exchange-base-sepolia"),
+    "the only things persisted for the source are its cursor and its contract's checkpoint (no range, no limit)",
+  );
   m8.cursors.set("exchange-base-sepolia", 62175999);
   const afterRestart = createEvmSettlementSource({ cfg: { ...baseCfg, maxBlockRange: 50000 }, rpc: evmRpc, db: m8.db, backoff, sleep });
   await afterRestart.start();

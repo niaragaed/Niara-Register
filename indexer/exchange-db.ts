@@ -44,6 +44,11 @@ export type ExchangeDb = {
   /** Solana also passes the newest processed signature (the next `until`, migration 017). */
   saveCursor(source: string, value: number, lastSignature?: string): Promise<void>;
   readLastSignature?(source: string): Promise<string | null>;
+  /**
+   * Several block cursors in one write (EVM: the network cursor and one per
+   * settlement contract). Without it the source calls saveCursor for each.
+   */
+  saveCursors?(cursors: { source: string; value: number }[]): Promise<void>;
 };
 
 const SELECT_COLUMNS = [
@@ -112,6 +117,16 @@ export function createExchangeDb(supabase: SupabaseClient, opts: { dryRun?: bool
       ({ error } = await supabase.from("registro_checkpoints").upsert(row(false)));
     }
     if (error) throw new Error(`Failed to save cursor (${source}): ${error.message}`);
+  }
+
+  /** One upsert for every cursor: they move together or not at all. */
+  async function saveCursors(cursors: { source: string; value: number }[]): Promise<void> {
+    if (opts.dryRun || cursors.length === 0) return;
+    const at = new Date().toISOString();
+    const { error } = await supabase
+      .from("registro_checkpoints")
+      .upsert(cursors.map((c) => ({ fonte: c.source, ultimo_bloco: c.value, atualizado_em: at })));
+    if (error) throw new Error(`Failed to save cursors (${cursors.map((c) => c.source).join(", ")}): ${error.message}`);
   }
 
   async function readLastSignature(source: string): Promise<string | null> {
@@ -198,7 +213,7 @@ export function createExchangeDb(supabase: SupabaseClient, opts: { dryRun?: bool
     );
   }
 
-  return { saveSettlements, readCursor, saveCursor, readLastSignature, tryLease, releaseLease, listSettlements, settlementsOfTx, readCursors };
+  return { saveSettlements, readCursor, saveCursor, saveCursors, readLastSignature, tryLease, releaseLease, listSettlements, settlementsOfTx, readCursors };
 }
 
 export type ExchangeDbClient = ReturnType<typeof createExchangeDb>;

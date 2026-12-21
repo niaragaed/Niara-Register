@@ -147,7 +147,15 @@ export function createApiHandler(deps: Deps) {
           return {
             network,
             indexed: active,
+            /** The contract new settlements come from (EVM: the current NiaraSettlement). */
             contract: s.missing.length === 0 ? (s.kind === "solana" ? s.programId : s.settlement) : null,
+            /** EVM: every NiaraSettlement read, retired ones included, and the blocks it is read in (`to` null = open); Solana: the program from its start slot. */
+            contracts:
+              s.missing.length === 0
+                ? s.kind === "solana"
+                  ? [{ address: s.programId, from: s.startSlot, to: null }]
+                  : s.settlements.map((c) => ({ address: c.address, from: c.startBlock, to: c.endBlock }))
+                : [],
             unit: s.kind === "solana" ? "slot" : "block",
             lastSynced: c ? c.value : null,
             /** Block/slot the indexer scans up to (finalized), or null if unknown. */
