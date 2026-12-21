@@ -138,6 +138,14 @@ Values at the time of writing (2026-11-25), to copy into the Railway variables:
 | `EXCHANGE_TEMPO_SETTLEMENT` / `_CASHBACK_DISTRIBUTOR` | same two addresses | `broadcast/Deploy.s.sol/42431/run-latest.json` |
 | `EXCHANGE_TEMPO_START_BLOCK` | `44456032` | NiaraSettlement CREATE receipt (42431) |
 
+After the NiaraSettlement redeploy (phase 1 on 2026-12-19), each EVM network also gets `EXCHANGE_<P>_SETTLEMENTS`, the retired contract and the new one. The exact values, their evidence (`broadcast/RedeploySettlement.s.sol/<chainId>/run-latest.json`) and the order relative to the Exchange's phase 2 are in [docs/deploy-r2.md](docs/deploy-r2.md):
+
+| Variable | Value |
+|---|---|
+| `EXCHANGE_BASE_SEPOLIA_SETTLEMENTS` | `0x14C6F9DeD6C97F67149B4305c57331F9d3820B6F:59342270,0xfDEF67ED2B3b0B30e16dB4834a7Ff74eB0C5c8dE:73630354` |
+| `EXCHANGE_ROBINHOOD_SETTLEMENTS` | `0x14C6F9DeD6C97F67149B4305c57331F9d3820B6F:153889914,0xfDEF67ED2B3b0B30e16dB4834a7Ff74eB0C5c8dE:166711699` |
+| `EXCHANGE_TEMPO_SETTLEMENTS` | `0x14C6F9DeD6C97F67149B4305c57331F9d3820B6F:44456032,0x1cdc41ce1b19cB2dabD07d1e413AC5736782c33F:49799524` |
+
 Required per network (a network with any of them missing is logged as "not configured" and skipped; nothing is guessed):
 
 - Solana: `EXCHANGE_SOLANA_RPC_URL`, `EXCHANGE_SOLANA_PROGRAM_ID`, `EXCHANGE_SOLANA_START_SLOT`.
