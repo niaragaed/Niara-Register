@@ -430,14 +430,15 @@ between events). The poll then stays at its 30 s base all day:
 |---|---|---|---|---|---|
 | Sepolia (Register) | × 70 = 201,600 | × 20 (`eth_getBlockByNumber`) = 345,600 | 547,200 | 850,000 | 64% |
 | Base Sepolia, Robinhood, HyperEVM, Tempo (Register + Exchange) | × 150 = 432,000 | × 40 (one block read each side) = 691,200 | 1,123,200 | 1,700,000 | 66% |
-| Solana devnet (Register + Exchange) | × 180 = 518,400 | × 130 (`solana` and `solana-v2` both `getTransaction` 2 × 40, `getAccountInfo` 10, Exchange `getTransaction` 40) = 2,246,400 | 2,764,800 | 4,150,000 | 67% |
-| Every chain at once | | | 7,804,800 | 11,800,000 | |
+| Solana devnet (Register + Exchange + Wallet) | × 220 = 633,600 | × 170 (`solana` and `solana-v2` both `getTransaction` 2 × 40, `getAccountInfo` 10, Exchange `getTransaction` 40, Wallet `getTransaction` 40) = 2,937,600 | 3,572,640 (with the Wallet program guard's fixed 1,440) | 5,000,000 (the cap) | 71% |
+| Every chain at once | | | 8,612,640 | 12,650,000 | |
 
 1.5× keeps a busy day under the 80% warning. The 25M / 5 cap (no chain spends more than a
-fifth of the month in one day) does not bind on testnet. It binds on the `mainnet` profile,
+fifth of the month in one day) binds on testnet only for Solana since the Wallet source (R3), whose
+busy day still stays at 71%, under the warning. It binds on every chain on the `mainnet` profile,
 where 4 s polling makes every busy day exceed 5M (Ethereum, at 12 s: 1.3M).
 
-**Why a monthly guard as well.** Every chain busy at once costs 7.8M CU a day, close to five
+**Why a monthly guard as well.** Every chain busy at once costs 8.6M CU a day, more than five
 days of the whole team's envelope. No set of daily budgets can let a busy day through and also
 add up to the month. So the Register's monthly allocation is what bounds the team, with
 the shared counter (`indexer_cu_add` returns every chain's month total):
@@ -450,11 +451,39 @@ the shared counter (`indexer_cu_add` returns every chain's month total):
   this warning flags it within about a day.
 
 **How much activity fits.** With every chain on Alchemy and idle, the Register spends about
-245k CU a day (F1), 7.6M in a 31-day month, which leaves about 17.4M of the allocation for
-activity. A busy day costs over idle about 0.53M on Sepolia, 1.08M on each EVM chain with an
-Exchange source, and 2.71M on Solana. That is about 16 busy EVM-chain-days, or 6 busy Solana
-days, or 2 days of every chain busy at once, per month, before the monthly guard pauses
-anything. The biggest single cost of a busy Solana day is fetching every Register transaction
+258k CU a day (F1's 245k plus the Wallet source's 13k, below), 8.0M in a 31-day month, which
+leaves about 17.0M of the allocation for activity. A busy day costs over idle about 0.53M on
+Sepolia, 1.08M on each EVM chain with an Exchange source, and 3.51M on Solana. That is about 15
+busy EVM-chain-days, or 4 busy Solana days, or 2 days of every chain busy at once, per month,
+before the monthly guard pauses anything. The biggest single cost of a busy Solana day is fetching every Register transaction
 twice (`solana` and `solana-v2` watch the same program). A shared per-tick transaction cache
 would cut that 2,246,400 to about 1,555,200. That is noted for the mainnet work, not needed
 inside this envelope.
+
+### G1. The Niara Wallet source (R3, `wallet-solana.ts`, `wallet-guard.ts`)
+
+The Register now also records every Niara Wallet transaction on Solana devnet (program
+`62hYjo…XYSA`), in the Solana chain loop, under the same lease, meter, daily budget and monthly
+allocation. Its CU are the Register's, not the `CU_RESERVE_WALLET` reserve (that reserve is the
+Wallet app's own RPC use).
+
+| | Calls | CU |
+|---|---|---|
+| Each tick | 1 × `getSignaturesForAddress` (finalized, `until` = newest processed signature, limit 1000) | 40 |
+| Each successful transaction | 1 × `getTransaction` (failed signatures are skipped without one) | 40 |
+| Each new mint without decimals or symbol in the transaction | `getAccountInfo` on the mint, and on its Metaplex metadata when the mint has no metadata extension; cached per process | 10 – 20 |
+| Program guard, at start (each time the lease is taken) | 2 × `getAccountInfo` (program, ProgramData) | 20 |
+| Program guard, every `WALLET_PROGRAM_CHECK_MS` (10 min) | 1 × `getAccountInfo` with a 45-byte `dataSlice` (the ProgramData header); a full read (20) only after an upgrade | 10, so 1,440 a day |
+
+Projection, testnet profile:
+
+| Wallet source | Per day | Per 31-day month |
+|---|---|---|
+| Idle (5 min poll: 288 ticks × 40, plus the guard's 1,440) | 12,960 | 0.40M |
+| Busy bound (2,880 ticks × 40 + 17,280 transactions × 40 + 1,440) | 807,840 | (paused by the monthly guard long before) |
+
+`cu-plan.ts` adds the tick (40), the event (40) and the guard (`WALLET_GUARD_CU_PER_DAY`, as the
+`fixed` line of the Solana cost model): the Solana busy day goes from 2,764,800 to 3,572,640 CU and
+its daily budget from 4,150,000 to 5,000,000 (the allocation / 5 cap). `test/cu-plan.test.ts`
+and `test/wallet.test.ts` pin these numbers (an idle tick is 40 CU, a day of guard rechecks
+1,440).

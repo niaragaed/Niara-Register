@@ -14,6 +14,7 @@ Each source has its own checkpoint in `registro_checkpoints`:
 | **`base-sepolia-assinaturas`**, **`robinhood-testnet-assinaturas`**, **`hyperevm-testnet-assinaturas`**, **`tempo-testnet-assinaturas`** | Base Sepolia, Robinhood Chain Testnet, HyperEVM Testnet, Tempo Testnet | `DocumentoRegistrado` from the same `RegistroAssinaturas`, deployed at the same address. See [Additional EVM networks](#additional-evm-networks-evm-signaturests). |
 | **`solana-assinaturas`** | Solana devnet | `DocumentoRegistrado` from the `niara-register-solana` program (`9RPHqLou…`). See [Solana sources](#solana-sources-solanats-and-pmes-solanats). |
 | **`pmes-solana`** | Solana devnet | Offering and investment events from the `niara-pmes-solana` program (`FKefGFhU…`), written to the same SMEs ledger as Sepolia. See [Solana sources](#solana-sources-solanats-and-pmes-solanats). |
+| **`wallet-solana-devnet`** | Solana devnet | Every successful transaction of the Niara Wallet program (`62hYjowY…`), one row per invocation in `wallet_records` (migration 019). See [Niara Wallet records](#niara-wallet-records-wallet-ts). |
 
 The list of Sepolia offerings comes from the database (`registro_ofertas`, migration 004), not from an environment variable. The 11 legacy offerings are added by the migration's seed, and the orchestrator's offerings are added by the indexer itself. `OFERTAS_ONCHAIN` is no longer read.
 
@@ -21,7 +22,7 @@ Each event becomes a row in `registro_transacoes` (SMEs ledger) or `registro_ass
 
 ### RPC usage: one loop per chain (`chain-loop.ts`, `chain-rpc.ts`)
 
-Every Register source on a chain runs in the same tick, on the chain's [network profile](#network-profiles-profilests) schedule: on Sepolia the v1 batch and `sepolia-v2`; on each other EVM network `<network>-assinaturas` and `<network>-v2`; on Solana `solana`, `solana-v2` and `pmes-solana`. On an EVM chain a tick reads the head **once** (`eth_blockNumber`) and sends **one** `eth_getLogs` over every source's addresses and the union of their next ranges; each source then runs its own cycle, served from that response, and saves its own checkpoint. When the sources' ranges do not fit in one request (one source far behind), each catches up with its own calls until they line up again. A source that throws is logged and skipped for that tick; it never stops the others. The Exchange settlement sources keep their own loops (single-instance lease, `finalized` head), on the same profile schedule.
+Every Register source on a chain runs in the same tick, on the chain's [network profile](#network-profiles-profilests) schedule: on Sepolia the v1 batch and `sepolia-v2`; on each other EVM network `<network>-assinaturas` and `<network>-v2`; on Solana `solana`, `solana-v2`, `pmes-solana` and `wallet-solana-devnet`. On an EVM chain a tick reads the head **once** (`eth_blockNumber`) and sends **one** `eth_getLogs` over every source's addresses and the union of their next ranges; each source then runs its own cycle, served from that response, and saves its own checkpoint. When the sources' ranges do not fit in one request (one source far behind), each catches up with its own calls until they line up again. A source that throws is logged and skipped for that tick; it never stops the others. The Exchange settlement sources keep their own loops (single-instance lease, `finalized` head), on the same profile schedule.
 
 Inside the v1 batch, the three Sepolia sources are normally at the same block and move together. Events are split by address, and the three checkpoints are saved together.
 
@@ -60,7 +61,7 @@ Every JSON-RPC request is charged **before it is sent**, at Alchemy's price for 
 |---|---|---|
 | Sepolia | 547,200 CU | 850,000 |
 | Base Sepolia, Robinhood, HyperEVM, Tempo (Register + Exchange) | 1,123,200 CU | 1,700,000 |
-| Solana devnet (Register + Exchange) | 2,764,800 CU | 4,150,000 |
+| Solana devnet (Register + Exchange + Wallet records) | 3,572,640 CU | 5,000,000 (the allocation / 5 cap; the busy day is 71% of it) |
 
 On the `mainnet` profile (4 s polling) every daily budget hits the allocation / 5 cap (5M; Ethereum 1.3M). Polling mainnet would spend the monthly allocation in a few days: it needs the WebSocket trigger (F3) or a larger plan. Envelope variables: `CU_MONTHLY_ENVELOPE` (50,000,000), `CU_RESERVE_WALLET` (5,000,000), `CU_RESERVE_EXCHANGE_ENGINE` (15,000,000), `CU_RESERVE_SAFETY` (5,000,000); startup prints the arithmetic (`[budget] monthly envelope …`). Override a chain's daily budget with `PROFILE_<FAMILY>_DAILY_CU_BUDGET` (`0` turns the guard off; the CU are still counted). **The count is shared and persisted** (migration 018): every replica adds its charges to `indexer_cu_usage`, one row per (chain, UTC day, method), every 10 s, once at startup (which reads today's count before the first request) and at shutdown, through `indexer_cu_add`, which increments atomically and returns every chain's day and month totals. Each meter compares the shared total plus its own unsent charges with the budget, so a restart or another replica continues the same day's count. Without the migration or the database, the replica logs `[budget] shared CU counter not reachable (…)` once, keeps counting in memory and retries; the charges are sent once the table answers. `GET /health` reads the table (below).
 
@@ -99,7 +100,7 @@ Documents are idempotent per `(rede, hash_sha256)`, which requires `supabase/mig
 
 | Variable | Default | |
 |---|---|---|
-| `SOLANA_RPC_URL` | (required) | `https://solana-devnet.g.alchemy.com/v2/<key>`. Alchemy only: unset or another host → the three Solana Register sources (`solana-assinaturas`, `solana-v2`, `pmes-solana`) do not start. |
+| `SOLANA_RPC_URL` | (required) | `https://solana-devnet.g.alchemy.com/v2/<key>`. Alchemy only: unset or another host → the four Solana Register sources (`solana-assinaturas`, `solana-v2`, `pmes-solana`, `wallet-solana-devnet`) do not start. |
 | `SOLANA_PROGRAM_ID` | `9RPHqLouFjoUbPdcmA1GyHMeDoWvjZMuCyYFPBWLmTcR` | Register program |
 | `SOLANA_START_SLOT` | `509235000` | Deploy slot; starting point when there is no checkpoint |
 | `SOLANA_POLL_INTERVAL_MS` | profile (`30000`) | Base interval; idle backoff from the profile |
@@ -112,6 +113,28 @@ Documents are idempotent per `(rede, hash_sha256)`, which requires `supabase/mig
 | `PMES_SOLANA_START_SLOT` | `0` | With no checkpoint, reads the program's whole history (it has few transactions) |
 | `PMES_SOLANA_POLL_INTERVAL_MS` | profile (`30000`) | |
 | `PMES_SOLANA_DESATIVADO` | (unset) | `1` turns off only the SMEs source |
+
+## Niara Wallet records (`wallet-*.ts`)
+
+Every successful on-chain transaction of the Niara Wallet (wallet as a service): money in and out, charges, what agents did and how wallets are set up. The Wallet page of the Register (`/wallet`) reads it. What a record holds, field by field with its on-chain source, and how each instruction maps to a kind and to the Statement / Charges / Agent / Account categories: [`docs/wallet-records.md`](docs/wallet-records.md). Deploy steps and rollback: [`docs/deploy-r3.md`](docs/deploy-r3.md).
+
+- **Source of truth, vendored.** `vendor/niara-wallet/` holds the IDL (`client/idl/niara_wallet.json`) and the list of deployed binaries (`app/src/lib/program-binaries.json`) from niara-wallet `main` b132c8d, with `SOURCE.json` (commit, program, network, and each file's sha256 and git blob id). The files are read only through `wallet-idl.ts`, which refuses one whose sha256 differs from the manifest. To update: copy the files with `git show <commit>:<path>` from niara-wallet, update `SOURCE.json`, regenerate the fixtures (`node scripts/build-wallet-fixtures.mjs <path to niara-wallet>`, which uses Anchor's own Borsh coder from that checkout), and run `npm test`.
+- **Scan** (`wallet-solana.ts`), in the Solana chain loop (lease, meter, budgets): `getSignaturesForAddress(program)` at `finalized` with `until` = the newest processed signature, oldest first, at most `WALLET_SOLANA_MAX_TX_PER_TICK` `getTransaction` a tick (a slot is always finished), the rest of the listed backlog kept in memory. **Failed transactions are not recorded**: they moved no money and changed no state, and are skipped without a `getTransaction`.
+- **Decoding** (`wallet-idl.ts`, `wallet-decode.ts`): instructions and their accounts with the IDL; events both from `emit!` ("Program data:" lines, read only inside the program's own log frames) and `emit_cpi!` (the program's self-call signed by its `__event_authority` PDA), so another program cannot forge one. A CPI into the program from another program is an invocation too. An instruction the IDL does not know is still recorded, as `unknown_instruction`.
+- **Rows** (`wallet-classify.ts`, `wallet-db.ts`): one per invocation, insert-or-ignore on `(network, signature, ix_index, inner_index)` (`inner_index` −1 for a top-level instruction), so a re-scan, a restart or a second replica never writes twice. Only on-chain data: no contact, KYC, e-mail or device name exists on-chain, and none is read. Devnet rows are `testnet = true`.
+- **Program guard** (`wallet-guard.ts`): at start (each time the lease is taken) the deployed binary is hashed (ProgramData after its 45-byte header, trailing zeros trimmed) and compared with the vendored list; then every `WALLET_PROGRAM_CHECK_MS` the 45-byte header is read again and a changed slot or authority triggers a new hash. An unknown or unreadable program pauses **this source only**, with one log line (`[wallet] solana-devnet: program guard — …`) and `/health` `wallet[].guard`; its cursor stays, so it resumes where it stopped once the binary is known again (vendor the new IDL and binary list, then redeploy).
+- **More chains** (`wallet-config.ts`): one entry of `WALLET_DEPLOYMENTS` per chain the Wallet is deployed on (EVM Base, then Robinhood Chain and HyperEVM at the same address, then Tempo), plus a decoder for a new family. The table, the page and the categories already carry the network.
+
+| Variable | Default | |
+|---|---|---|
+| `WALLET_SOLANA_DISABLED` | (unset) | `1` turns the source off. |
+| `WALLET_SOLANA_START_SLOT` | `0` | First slot read when there is no checkpoint (0: the whole history). |
+| `WALLET_SOLANA_SIGNATURE_LIMIT` | `1000` | Page size of `getSignaturesForAddress`, 1–1000. |
+| `WALLET_SOLANA_MAX_TX_PER_TICK` | `10` | `getTransaction` calls per tick, at most. |
+| `WALLET_SOLANA_POLL_INTERVAL_MS` | the profile's | Base poll. |
+| `WALLET_PROGRAM_CHECK_MS` | `600000` | Program guard interval, at least 60000. |
+
+RPC: `SOLANA_RPC_URL` (Alchemy, as the other Solana Register sources). CU: 40 per tick, 40 per transaction, 10–20 per new mint, the guard 1,440 a day; about 13k CU a day idle ([`docs/alchemy-usage.md`](docs/alchemy-usage.md), G1).
 
 ## Exchange settlements (`exchange-*.ts`)
 
@@ -197,7 +220,7 @@ The same process serves a read-only HTTP API on `PORT` (Railway sets it once the
 | `GET /v1/settlements?network=&wallet=&limit=&cursor=` | `{ items, nextCursor }`, newest first (block time, then id). `network` is a slug, `wallet` an EVM address (any hex case) or a Solana public key: only settlements where it is the buyer or the seller (400 if it is neither format), `limit` 1–100 (default 50), `cursor` the previous page's `nextCursor` (opaque). |
 | `GET /v1/settlements/{network}/{tx}` | `{ network, txHash, indexed, items }`: every settlement of that transaction; **404** with `indexed: false` when it is not indexed (yet). |
 | `GET /v1/networks` | per network: `indexed` (configured and on), `contract` (where new settlements come from), `contracts` (EVM: every settlement contract read, `{ address, from, to }`, `to` null when open-ended; Solana: the program), `unit` (`block`/`slot`), `lastSynced`, `syncedAt`, `head` (the finalized block/slot the indexer scans up to, read from the RPC and cached 30 s; `null` if unknown) and `lag` (`head − lastSynced`, `null` if either is unknown). |
-| `GET /health` | Always 200 (a failing check would restart the replica): `{ ok: true, profile, indexer, budgets, reorgs }`. `indexer`: `lease`, `holder` and `active` (this replica runs the Register loops). `budgets`: `source` (`database`, the shared `indexer_cu_usage` table, or `memory` when it cannot be read), `day` (UTC), `month` (`allocation`, `used`, `percent`, `paused`, `resumesAt`) and per chain `network`, `budget`, `used`, `percent`, `paused`, `pausedBy` (`day` or `month`), `resumesAt`, `persisted`, `calls`, `byMethod` (`{ calls, cu }` per method, all replicas) and `monthUsed`. `reorgs`: per EVM chain `overlapBlocks`, `reorgs`, `missing` (logs not returned again) and `lastReorg` (`{ at, block, transactions }` or `null`), for this replica. |
+| `GET /health` | Always 200 (a failing check would restart the replica): `{ ok: true, profile, indexer, budgets, reorgs, wallet }`. `indexer`: `lease`, `holder` and `active` (this replica runs the Register loops). `budgets`: `source` (`database`, the shared `indexer_cu_usage` table, or `memory` when it cannot be read), `day` (UTC), `month` (`allocation`, `used`, `percent`, `paused`, `resumesAt`) and per chain `network`, `budget`, `used`, `percent`, `paused`, `pausedBy` (`day` or `month`), `resumesAt`, `persisted`, `calls`, `byMethod` (`{ calls, cu }` per method, all replicas) and `monthUsed`. `reorgs`: per EVM chain `overlapBlocks`, `reorgs`, `missing` (logs not returned again) and `lastReorg` (`{ at, block, transactions }` or `null`), for this replica. `wallet`: per Wallet source `network`, `source`, `program`, `paused`, `guard` (`status` `unchecked` / `known` / `unknown` / `unreadable`, `binary`, `sha256`, `size`, `deployedSlot`, `programData`, `checkedAt`, `reason`), `checkpoint` (slot) and `pending` (listed, not yet read). |
 
 Amounts are integers in base units, as strings (`baseQuantity`, `notional`, `fee`, `cashback`, `sellerReceives`), plus `lots` and `price` as above and the asset / payment token with `symbol` and `decimals`. CORS allows only the origins in `API_CORS_ORIGINS` (comma-separated; default `https://register.niaraglobal.com,https://niara-register.vercel.app`). GET and OPTIONS only, no credentials. `EXCHANGE_API_DISABLED=1` turns it off.
 
@@ -238,7 +261,7 @@ Optional: `<PREFIX>FINALITY` (`finalized`, the default, or `depth`), `<PREFIX>CO
 | `robinhood-testnet-assinaturas`, `robinhood-testnet-v2` | `ROBINHOOD_RPC_URL` | `https://robinhood-testnet.g.alchemy.com/v2/<key>` (`robinhood-testnet`) |
 | `hyperevm-testnet-assinaturas`, `hyperevm-testnet-v2` | `HYPEREVM_RPC_URL` | `https://hyperliquid-testnet.g.alchemy.com/v2/<key>` (`hyperliquid-testnet`) |
 | `tempo-testnet-assinaturas`, `tempo-testnet-v2` | `TEMPO_RPC_URL` | `https://tempo-moderato.g.alchemy.com/v2/<key>` (`tempo-moderato`) |
-| `solana-assinaturas`, `solana-v2`, `pmes-solana` | `SOLANA_RPC_URL` | `https://solana-devnet.g.alchemy.com/v2/<key>` (`solana-devnet`) |
+| `solana-assinaturas`, `solana-v2`, `pmes-solana`, `wallet-solana-devnet` | `SOLANA_RPC_URL` | `https://solana-devnet.g.alchemy.com/v2/<key>` (`solana-devnet`) |
 | `exchange-solana-devnet` | `EXCHANGE_SOLANA_RPC_URL` | `https://solana-devnet.g.alchemy.com/v2/<key>` (`solana-devnet`) |
 | `exchange-base-sepolia` | `EXCHANGE_BASE_SEPOLIA_RPC_URL` | `https://base-sepolia.g.alchemy.com/v2/<key>` (`base-sepolia`) |
 | `exchange-robinhood-testnet` | `EXCHANGE_ROBINHOOD_RPC_URL` | `https://robinhood-testnet.g.alchemy.com/v2/<key>` (`robinhood-testnet`) |
@@ -267,6 +290,7 @@ If the key's Alchemy app restricts networks, enable each network above in the Al
 - **`cu-persist.test.ts`** tests the shared CU counter with an in-memory store that follows `indexer_cu_add`: another replica and a restart continue the same day's count (and pause on the shared total), a flush in flight never double-counts, an unreachable store keeps counting in memory and sends everything once when it is back, deltas from before midnight keep their day, and `/health` reads the table.
 - **`cu-budget.test.ts`** tests the daily CU budget with an injected clock: CU per method, the 80% warning, the pause at 100% (a paused request never reaches the network), only that chain pausing, resuming on the next UTC day, the wiring into ethers, `@solana/web3.js` and the Exchange JSON-RPC (against a local mock server on 127.0.0.1), and the `/health` fields.
 
+- **`wallet.test.ts`** tests the Niara Wallet source with synthetic transactions built from the vendored IDL by Anchor's own coder (`test/fixtures/wallet`, `scripts/build-wallet-fixtures.mjs`), a mocked RPC and an in-memory database: the vendored files against their sha256, git blob ids and commit; every discriminator recomputed; the decoding of every instruction, owner action, proposal, agent and charge path, CPI, forged event, failed, unknown and truncated case; Wallet accounts of 313, 534 and 806 bytes; the program guard (known, unknown, unreadable, header recheck, upgrade, budget errors); the per-tick cap, slot boundary, `until`, idempotency, a restart after a failed cursor write, pause and resume; the category of every kind; and the CU of an idle tick and of the guard.
 - **`solana.test.ts`** tests event decoding and attribution offline (an event forged by another program is ignored), and, only with `SOLANA_TEST_NETWORK=1` and `SOLANA_RPC_URL` set, one cycle against devnet with an in-memory database.
 - **`evm-signatures.test.ts`** tests the additional EVM networks' loop with an in-memory RPC and database: chunks, the confirmation margin, the address filter and resuming after an error.
 - **`pmes-solana.test.ts`** tests the SMEs-on-Solana event decoding offline; set `PMES_SOLANA_TEST_RPC` to also run cycles against a real RPC.

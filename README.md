@@ -14,13 +14,14 @@
 
 Niara is a financial infrastructure that connects documents, companies, assets and markets: **Register → SMEs → Exchange → Neobank**. Register is the first layer. Every other Niara product writes its records here.
 
-The app has three areas:
+The app has four areas:
 
 | Area | Route | What it shows |
 |---|---|---|
 | **Document signing** | [`/signatures`](https://niara-register.vercel.app/signatures) | The user selects a file and the browser computes its **SHA-256 hash locally**, so the file is never uploaded. The user connects a **self-custody wallet**, checks whether that hash is already on-chain, and signs a transaction that records the hash, the signer, a timestamp, and the document's name and type. Below the form is a ledger of every recorded document, from all six networks. |
 | **SME Registry** | [`/sme-registry`](https://niara-register.vercel.app/sme-registry) | A mirror of the real investment transactions of [Niara SMEs](https://niara-pmes.vercel.app) (offerings created, investments, closings, share redemptions, fund releases, refunds) on **Ethereum Sepolia** and **Solana devnet**. Each entry links to its transaction on the block explorer. |
 | **Exchange Registry** (formerly Global Registry) | [`/global-registry`](https://register.niaraglobal.com/global-registry) | An independent on-chain record of **Niara Exchange settlements** on Solana devnet, Base Sepolia, Robinhood Chain testnet and Tempo testnet (HyperEVM testnet once the contracts are deployed there). The Register indexer reads each network directly (finalized data only) and serves the rows through its own read API; nothing is copied from the Exchange's database. Testnet only, test tokens. Deep link: `/global-registry/{network}/{tx}` (linked from niaraglobal.com: the route keeps its name). |
+| **Wallet** | [`/wallet`](https://register.niaraglobal.com/wallet) | Every successful on-chain transaction of the **Niara Wallet** (wallet as a service) on Solana devnet, read from the chain by the Register indexer: money in and out, charges, what AI agents did (marked with the Nia-Orb on both sides) and how wallets are set up, with filters by category (Statement, Charges, Agent, Account), asset, date and address, and a page per transaction. Only on-chain data: no contacts, KYC, e-mail or device names. Every record is marked TESTNET. Fields and sources: [`indexer/docs/wallet-records.md`](indexer/docs/wallet-records.md). |
 
 There is also an `/explorer` route that reads transactions and addresses live from the official RPC. It exists for **HyperEVM Testnet**, which has no working public block explorer, and it shows the `curl` calls so anyone can repeat the query.
 
