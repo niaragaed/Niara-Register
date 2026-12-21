@@ -70,7 +70,9 @@ export default async function WalletPage({ searchParams }: { searchParams: Promi
         {WALLET_CATEGORIES.map((c) => categoryLink(c, w.categories[c]))}
       </nav>
 
-      {/* A plain GET form: the query string is the state. */}
+      {/* A plain GET form: the query string is the state. Dates are typed text
+          (YYYY-MM-DD), not <input type="date">, whose format follows the browser's
+          language instead of the app's. */}
       <form method="get" action="/wallet" className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-[1fr_auto_auto_2fr_auto]">
         {filters.category && <input type="hidden" name="category" value={filters.category} />}
         <label className="flex flex-col gap-1">
@@ -87,11 +89,11 @@ export default async function WalletPage({ searchParams }: { searchParams: Promi
         </label>
         <label className="flex flex-col gap-1">
           <span className={label}>{w.filterFrom}</span>
-          <input type="date" name="from" defaultValue={filters.from ?? ""} className={field} />
+          <input name="from" defaultValue={filters.from ?? ""} placeholder={w.datePlaceholder} pattern="\d{4}-\d{2}-\d{2}" maxLength={10} autoComplete="off" className={`${field} font-mono placeholder:font-body placeholder:text-slate/60`} />
         </label>
         <label className="flex flex-col gap-1">
           <span className={label}>{w.filterTo}</span>
-          <input type="date" name="to" defaultValue={filters.to ?? ""} className={field} />
+          <input name="to" defaultValue={filters.to ?? ""} placeholder={w.datePlaceholder} pattern="\d{4}-\d{2}-\d{2}" maxLength={10} autoComplete="off" className={`${field} font-mono placeholder:font-body placeholder:text-slate/60`} />
         </label>
         <label className="flex min-w-0 flex-col gap-1">
           <span className={label}>{w.filterWallet}</span>

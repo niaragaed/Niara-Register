@@ -14,6 +14,7 @@ export function SiteHeader({ locale }: { locale: Locale }) {
     { href: "/signatures", label: t.nav.signing },
     { href: "/verify", label: t.nav.verify },
     { href: "/transferable", label: t.nav.transferable },
+    { href: "/wallet", label: t.nav.wallet },
   ];
   const products = [
     { href: "https://niaraglobal.com", label: t.nav.exchange },
