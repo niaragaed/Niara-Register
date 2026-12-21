@@ -46,7 +46,7 @@ function memoryStore(now: () => number) {
 async function main() {
   // ── two instances, one polls ─────────────────────────────────────────────────
   {
-    let t = 0;
+    const t = 0;
     const now = () => t;
     const store = memoryStore(now);
     const sleep = async () => {};

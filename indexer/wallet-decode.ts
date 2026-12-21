@@ -136,12 +136,15 @@ export function createWalletDecoder(idl: Idl = walletIdl()) {
       if (k === undefined) throw new Error(`${signature}: account index ${i} outside the account keys`);
       return k;
     };
-    const invocations: (Invocation & { stackHeight: number | null })[] = [];
+    const invocations: Invocation[] = [];
+    // Stack height of each invocation, index-aligned with `invocations`; only used to find an event's owner.
+    const heights: (number | null)[] = [];
     const inner = new Map((tx.meta.innerInstructions ?? []).map((g) => [g.index, g.instructions]));
 
     tx.transaction.message.instructions.forEach((ix, i) => {
       if (keyOf(ix.programIdIndex) === programId) {
-        invocations.push({ ixIndex: i, innerIndex: -1, stackHeight: 1, events: [], ...decodeInstruction(base58Decode(ix.data), ix.accounts.map(keyOf)) });
+        invocations.push({ ixIndex: i, innerIndex: -1, events: [], ...decodeInstruction(base58Decode(ix.data), ix.accounts.map(keyOf)) });
+        heights.push(1);
       }
       const top = keyOf(ix.programIdIndex) === programId ? invocations[invocations.length - 1] : null;
       (inner.get(i) ?? []).forEach((iix, j) => {
@@ -149,15 +152,20 @@ export function createWalletDecoder(idl: Idl = walletIdl()) {
         const data = base58Decode(iix.data);
         const isEvent = data.length >= 16 && data.subarray(0, 8).equals(ANCHOR_EVENT_IX_TAG) && keyOf(iix.accounts[0]) === authority;
         if (!isEvent) {
-          invocations.push({ ixIndex: i, innerIndex: j, stackHeight: iix.stackHeight ?? null, events: [], ...decodeInstruction(data, iix.accounts.map(keyOf)) });
+          invocations.push({ ixIndex: i, innerIndex: j, events: [], ...decodeInstruction(data, iix.accounts.map(keyOf)) });
+          heights.push(iix.stackHeight ?? null);
           return;
         }
         // The emitting invocation: the nearest earlier one of this instruction that sits one level up.
         const height = iix.stackHeight ?? null;
-        const owner =
-          [...invocations]
-            .reverse()
-            .find((v) => v.ixIndex === i && (height === null || v.stackHeight === null || v.stackHeight < height)) ?? top;
+        let owner = top;
+        for (let k = invocations.length - 1; k >= 0; k--) {
+          const h = heights[k];
+          if (invocations[k].ixIndex === i && (height === null || h === null || h < height)) {
+            owner = invocations[k];
+            break;
+          }
+        }
         const event = decodeEvent(data.subarray(8), "cpi");
         if (owner && event) owner.events.push(event);
       });
@@ -199,7 +207,7 @@ export function createWalletDecoder(idl: Idl = walletIdl()) {
     // Log events first, as emitted (emit! runs before the handler returns; emit_cpi events were added above in order).
     for (const v of invocations) v.events.sort((a, b) => (a.via === b.via ? 0 : a.via === "log" ? -1 : 1));
 
-    return { ...base, invocations: invocations.map(({ stackHeight: _s, ...v }) => v), logsTruncated, logEventsDropped: !aligned };
+    return { ...base, invocations, logsTruncated, logEventsDropped: !aligned };
   }
 
   return { programId, decodeTransaction, decodeInstruction, decodeEvent, decoder };

@@ -119,6 +119,34 @@ function recordingLog() {
     check(u.instruction === null && /^[0-9a-f]{16}$/.test(u.discriminator ?? "") && !!u.decodeError, "an unknown discriminator is kept with its hex and the reason");
   }
   {
+    // The stack height is decoder-internal: no decoded invocation carries it.
+    const withHeight = txFixtures.cases.filter((c) => c.tx.meta?.innerInstructions?.some((g) => g.instructions.some((x) => typeof x.stackHeight === "number")));
+    check(withHeight.length > 0, `${withHeight.length} fixtures have inner instructions with a stack height`);
+    check(
+      txFixtures.cases.every((c) => decoder.decodeTransaction(c.tx).invocations.every((v) => !("stackHeight" in v))),
+      `no decoded invocation has a stackHeight key (${txFixtures.cases.length} fixtures)`,
+    );
+    // Nested CPIs: instruction 2 is another program whose inner program call (height 2) emits an event at height 3.
+    const nested = decoder.decodeTransaction(caseOf("multi_and_cpi").tx);
+    const at = (r: typeof nested, ix: number, inner: number) => r.invocations.find((v) => v.ixIndex === ix && v.innerIndex === inner);
+    check(at(nested, 1, -1)?.events.length === 1 && at(nested, 2, 0)?.events.length === 1, "nested CPIs: each event belongs to the invocation one level up (1/-1 and 2/0 hold one each)");
+    check(nested.invocations.every((v) => !("stackHeight" in v)), "nested CPIs: no stackHeight key");
+    // Same height as the invocation: it is not one level up, so the event has no owner (instruction 2 is not the program's).
+    const sameLevel = clone(caseOf("multi_and_cpi").tx);
+    for (const g of sameLevel.meta!.innerInstructions ?? []) if (g.index === 2) g.instructions.forEach((x) => (x.stackHeight = 2));
+    const sameR = decoder.decodeTransaction(sameLevel);
+    check(at(sameR, 2, 0)?.events.length === 0 && at(sameR, 1, -1)?.events.length === 1, "owner attribution reads the stack height: an event at the invocation's own height is not attributed to it");
+    // Missing stackHeight (older RPC responses): the nearest earlier invocation of the instruction owns the event.
+    const noHeight = clone(caseOf("multi_and_cpi").tx);
+    for (const g of noHeight.meta!.innerInstructions ?? []) for (const x of g.instructions) delete x.stackHeight;
+    const noR = decoder.decodeTransaction(noHeight);
+    check(at(noR, 2, 0)?.events.length === 1 && at(noR, 1, -1)?.events.length === 1, "a missing stackHeight: the event goes to the nearest earlier invocation of its instruction");
+    check(noR.invocations.every((v) => !("stackHeight" in v)), "a missing stackHeight: no stackHeight key either");
+    const nullHeight = clone(caseOf("multi_and_cpi").tx);
+    for (const g of nullHeight.meta!.innerInstructions ?? []) for (const x of g.instructions) x.stackHeight = null;
+    check(isDeepStrictEqual(decoder.decodeTransaction(nullHeight), noR), "a null stackHeight decodes like a missing one");
+  }
+  {
     // One more frame of the program in the log than invocations: events dropped and flagged, not a crash.
     const tx = clone(caseOf("create_wallet").tx);
     tx.meta!.logMessages = [...(tx.meta!.logMessages ?? []), `Program ${txFixtures.program} invoke [1]`, `Program ${txFixtures.program} success`];

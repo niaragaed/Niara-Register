@@ -6,7 +6,6 @@
  */
 import { ethers } from "ethers";
 import { createChunkController, fetchAdaptive, isRangeRefusal, isTimeout, isUnreachable, providerRangeLimit } from "../chunking";
-import { createJsonRpc, RpcError as JsonRpcError } from "../exchange-rpc";
 import { RpcError } from "../exchange-rpc";
 
 let failures = 0;
@@ -35,6 +34,37 @@ function check(c: boolean, d: string) {
   check(!isRangeRefusal(new RpcError("eth_getLogs", 0, "network error")) && !isRangeRefusal(new Error("invalid argument")), "other errors are not range refusals");
   const wrapped = new Error("Failed to read logs", { cause: hyper });
   check(isTimeout(wrapped), "a wrapped error is classified by its cause");
+
+  console.log("\n— unreachable nodes —");
+  const unreachable = (e: unknown) => isUnreachable(e);
+  check(unreachable(ethers.makeError("could not connect", "NETWORK_ERROR", { event: "noNetwork" } as never)), "ethers NETWORK_ERROR is unreachable");
+  check(unreachable(new RpcError("eth_getLogs", 0, "network error")), "RpcError code 0 'network error' is unreachable");
+  check(unreachable(new RpcError("eth_getLogs", 502, "Bad Gateway", 502)) && unreachable(new RpcError("eth_getLogs", 503, "Service Unavailable", 503)), "HTTP 502 and 503 are unreachable");
+  for (const text of ["fetch failed", "connect ECONNREFUSED 127.0.0.1:8545", "getaddrinfo ENOTFOUND rpc.example", "getaddrinfo EAI_AGAIN rpc.example", "read ECONNRESET", "socket hang up"]) {
+    check(unreachable(new Error(text)), `"${text}" is unreachable`);
+  }
+  check(unreachable(new Error("Failed to read logs", { cause: new Error("fetch failed") })), "a wrapped 'fetch failed' is unreachable (by its cause)");
+  check(!unreachable(hyper) && !unreachable(new RpcError("eth_getLogs", 504, "HTTP 504", 504)), "a timeout is never unreachable (a smaller range may help)");
+  check(!unreachable(new Error("read ECONNRESET timeout")), "a timeout wins over a connection-reset word");
+  check(!unreachable(new RpcError("eth_getLogs", 429, "Too Many Requests", 429)), "a rate limit is not unreachable");
+  check(!unreachable(new RpcError("eth_getLogs", 413, "HTTP 413", 413)) && !unreachable(new Error("block range too large")), "a range refusal is not unreachable");
+  check(!unreachable(new Error("invalid argument")) && !unreachable(undefined) && !unreachable("fetch"), "other errors and non-errors are not unreachable");
+
+  console.log("\n— stated provider limits —");
+  const limit = (m: string) => providerRangeLimit(new RpcError("eth_getLogs", -32600, m));
+  check(limit("Log response size exceeded. this block range should work: [0x3d38a92, 0x3d38a9b]") === 10, "Alchemy hex pair is inclusive: [0x3d38a92, 0x3d38a9b] → 10");
+  check(limit("this block range should work: [100, 149]") === 50, "Alchemy decimal pair [100, 149] → 50");
+  check(limit("this block range should work: [0x10, 0x10]") === 1, "a one-block pair → 1");
+  check(limit("should work: [0x20, 0x10]") === null, "a reversed pair states no usable limit → null");
+  check(limit("eth_getLogs is limited to a 10,000 range") === 10000, "'limited to a 10,000 range' → 10000");
+  check(limit("limited to a 200 range") === 200, "'limited to a 200 range' → 200");
+  check(limit("up to a 10 block range") === 10, "'up to a 10 block range' → 10");
+  check(limit("you can make eth_getLogs requests with up to a 2K block range") === 2000, "'up to a 2K block range' → 2000");
+  check(limit("maximum block range is 5000") === 5000, "'maximum block range is 5000' → 5000");
+  check(limit("max range of 3k") === 3000, "'max range of 3k' → 3000");
+  check(limit("block range too large") === null && limit("query returned more than 10000 results") === null && limit("") === null, "no stated limit → null (the halving fallback applies)");
+  check(providerRangeLimit(undefined) === null && providerRangeLimit("boom") === null, "non-errors → null");
+  check(providerRangeLimit(new Error("Failed to read logs", { cause: new Error("up to a 10 block range") })) === 10, "a limit stated in the cause is read");
 
   console.log("\n— controller —");
   const c = createChunkController({ min: 4, max: 64, initial: 8, growAfter: 3 });
