@@ -1,0 +1,14 @@
+node_modules
+.env
+.env.*
+keypairs
+*.key
+*.pem
+**/.env
+**/.env.*
+**/keypairs
+**/*.key
+**/*.pem
+test
+docs
+logs

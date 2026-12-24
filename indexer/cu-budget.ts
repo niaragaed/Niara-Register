@@ -481,10 +481,12 @@ export function createBudgetRegistry(
         if (!stopped) await sleep(intervalMs);
       }
     },
-    /** Stops the periodic flush and sends what is left. */
+    /** Stops the periodic flush and sends what is left. Rejects if it could not be saved. */
     async stop(): Promise<void> {
       stopped = true;
-      await flush();
+      // A flush in flight does not carry what was charged after it started.
+      await inflight;
+      if (!(await flush()) && store) throw new Error(`last CU flush not saved: ${failing}`);
     },
     snapshots(): BudgetSnapshot[] {
       return [...meters.values()].map((m) => m.snapshot());

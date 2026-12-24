@@ -159,7 +159,8 @@ export function createExchangeDb(supabase: SupabaseClient, opts: { dryRun?: bool
 
   async function releaseLease(name: string, holder: string): Promise<void> {
     if (opts.dryRun) return;
-    await supabase.rpc("exchange_indexer_release_lease", { p_name: name, p_holder: holder });
+    const { error } = await supabase.rpc("exchange_indexer_release_lease", { p_name: name, p_holder: holder });
+    if (error) throw new Error(`Failed to release the indexer lease "${name}": ${error.message}`);
   }
 
   // ── reads for the public API ───────────────────────────────────────────────────

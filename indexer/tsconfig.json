@@ -9,5 +9,5 @@
     "resolveJsonModule": true,
     "outDir": "dist"
   },
-  "include": ["*.ts", "test/*.ts", "scripts/verify-integrity.ts", "scripts/wallet-dry-run.ts"]
+  "include": ["*.ts", "test/*.ts", "test/fixtures/container-main/index.ts", "scripts/verify-integrity.ts", "scripts/wallet-dry-run.ts"]
 }

@@ -49,7 +49,7 @@ Cost projection and the reasoning behind the values: [`docs/alchemy-usage.md`](d
 
 ### One active indexer (`lease.ts`)
 
-Exactly one replica polls. At startup every replica tries to take the `register-indexer` row of `exchange_indexer_lease` (migration 016, the same function as the Exchange lease, TTL `EXCHANGE_LEASE_TTL_SECONDS`, default 90 s) and renews it every TTL/3. Only the holder runs the Register chain loops. Every chain loop checks the lease before each tick, and the other replicas serve the HTTP API only and keep retrying: `[indexer] lease register-indexer held by another instance — standing by`. A holder that cannot renew stops polling at 2/3 of the TTL, before the row can expire. On SIGTERM the holder frees the row, so the next deployment takes over at once. A holder that dies without freeing it is replaced after the TTL. Each time a replica takes the lease, its sources re-read their cursors from the database before the first tick, because the previous holder moved them. The Exchange loops now do the same. `GET /health` shows `indexer: { lease, holder, active }` for the replica that answers.
+Exactly one replica polls. At startup every replica tries to take the `register-indexer` row of `exchange_indexer_lease` (migration 016, the same function as the Exchange lease, TTL `EXCHANGE_LEASE_TTL_SECONDS`, default 90 s) and renews it every TTL/3. Only the holder runs the Register chain loops. Every chain loop checks the lease before each tick, and the other replicas serve the HTTP API only and keep retrying: `[indexer] lease register-indexer held by another instance — standing by`. A holder that cannot renew stops polling at 2/3 of the TTL, before the row can expire. On SIGTERM the holder frees the row (`shutdown.ts`), so the next deployment takes over on its next attempt, at most TTL/3 later. This needs Node to be the container's main process and a drain time on Railway (see [Continuous operation](#continuous-operation-production)). A holder that dies without freeing it is replaced after the TTL. Each time a replica takes the lease, its sources re-read their cursors from the database before the first tick, because the previous holder moved them. The Exchange loops now do the same. `GET /health` shows `indexer: { lease, holder, active }` for the replica that answers.
 
 ### Daily CU budget per chain (`cu-budget.ts`)
 
@@ -209,7 +209,7 @@ RPC URLs are Railway secrets (they may carry a provider key).
 
 **One network never blocks another:** each has its own loop, cursor and RPC; an error is logged and retried next cycle.
 
-**Single instance.** Railway can run several replicas and overlaps deployments. Only the holder of the `exchange_indexer_lease` row (taken and renewed every TTL/3 through `exchange_indexer_try_lease`, freed on SIGTERM) runs the settlement sources; the read API runs on every replica. The Register loops use the same mechanism under their own lease name (see [One active indexer](#one-active-indexer-leasets)).
+**Single instance.** Railway can run several replicas and overlaps deployments. Only the holder of the `exchange_indexer_lease` row (taken and renewed every TTL/3 through `exchange_indexer_try_lease`, freed on SIGTERM by `shutdown.ts`) runs the settlement sources; the read API runs on every replica. The Register loops use the same mechanism under their own lease name (see [One active indexer](#one-active-indexer-leasets)).
 
 ### Public read API (`exchange-api.ts`)
 
@@ -286,6 +286,8 @@ If the key's Alchemy app restricts networks, enable each network above in the Al
 `npm test` runs every file in `test/` listed in `package.json`. **No test calls an RPC**: every chain is a mock.
 
 - **`lease.test.ts`** tests the single active indexer with an in-memory lease that follows `exchange_indexer_try_lease`: with two instances only the holder's chain loop ticks; when the holder stops, the lease moves and the other polls; a holder that dies is replaced only after the TTL; a holder that cannot renew stops before the row expires; and the cursors are re-read each time the lease is taken.
+- **`shutdown.test.ts`** tests the shutdown sequence: every step runs, one failing does not stop the others, a hung one is abandoned at the limit, a second signal is ignored; and that the lease release and the last CU flush report a failure instead of hiding it.
+- **`container.test.ts`** checks the `Dockerfile`: `CMD` in exec form with neither npm nor a shell, and the copied files against the import graph of `index.ts`. It then runs the exact `CMD` argv on a fixture and sends it SIGTERM. Windows has no SIGTERM, so that part prints `SKIPPED (win32)` there; run it on Linux or WSL.
 - **`cu-plan.test.ts`** tests the budgets derived from the monthly envelope: the arithmetic, the busy-day projection and daily budget per chain, a full busy day through a meter (no warning, no pause), and the monthly allocation guard (pace warning, 80% warning, every chain paused at 100%, resumed next month).
 - **`cu-persist.test.ts`** tests the shared CU counter with an in-memory store that follows `indexer_cu_add`: another replica and a restart continue the same day's count (and pause on the shared total), a flush in flight never double-counts, an unreachable store keeps counting in memory and sends everything once when it is back, deltas from before midnight keep their day, and `/health` reads the table.
 - **`cu-budget.test.ts`** tests the daily CU budget with an injected clock: CU per method, the 80% warning, the pause at 100% (a paused request never reaches the network), only that chain pausing, resuming on the next UTC day, the wiring into ethers, `@solana/web3.js` and the Exchange JSON-RPC (against a local mock server on 127.0.0.1), and the `/health` fields.
@@ -389,11 +391,13 @@ Environment variable names are kept as they were (some are in Portuguese, e.g. `
 
 ## Continuous operation (production)
 
-This process must always be running (a `while (true)` polling loop). It is not serverless or a cron job, so it does not run on Vercel, which does not support long-running processes. In production it runs on **Railway** as a worker service (Root Directory `/indexer`, start command `npm start`), deployed from the `main` branch; the deploy order for the CU-reduction release, with a rollback per step, is in [`docs/deploy-r1b.md`](docs/deploy-r1b.md). Other options:
+This process must always be running (a `while (true)` polling loop). It is not serverless or a cron job, so it does not run on Vercel, which does not support long-running processes. In production it runs on **Railway** as a worker service (Root Directory `/indexer`, built from [`Dockerfile`](Dockerfile), **no start command in the service settings**), deployed from the `main` branch; the deploy order for the CU-reduction release, with a rollback per step, is in [`docs/deploy-r1b.md`](docs/deploy-r1b.md). Other options:
 
 - **Render** (worker service)
-- **Fly.io** (`fly launch` with a minimal `Dockerfile`, not included yet)
+- **Fly.io** (`fly launch` with the same `Dockerfile`)
 - A VM with `systemd` or `pm2` restarting the process if it stops
+
+**Stopping cleanly.** When a deployment is replaced, Railway sends SIGTERM to the container's main process. The `Dockerfile` runs `node --import tsx index.ts` directly, because `npm start` puts npm and a shell in front and the signal never reaches Node. `shutdown.ts` then frees both leases and flushes the CU counter (5 s at most) and logs each outcome. Two Railway settings matter: `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=15` (the default is 0 s before SIGKILL), and an empty start command, since one would override the image's `CMD`. Steps and expected logs: [`docs/deploy-r3e.md`](docs/deploy-r3e.md).
 
 Whichever option you choose, set the same variables as the `.env` file in the service environment.
 

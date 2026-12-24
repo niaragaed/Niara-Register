@@ -25,6 +25,7 @@ import { createChainTick, runChainLoop, type ChainParticipant } from "./chain-lo
 import { createBudgetRegistry, meteredFetch, meteredJsonRpc, rpcMethods } from "./cu-budget";
 import { createJsonRpc } from "./exchange-rpc";
 import { createLease, type Lease } from "./lease";
+import { installShutdown } from "./shutdown";
 import { describeEnvelope, envelope } from "./cu-plan";
 import { loadWalletConfig } from "./wallet-config";
 import { createWalletDb } from "./wallet-db";
@@ -622,13 +623,14 @@ if (exchangeConfig.api.enabled && !config.dryRun) {
   });
 }
 
-/** Frees the exchange lease (at most 5 s), then exits. */
-async function shutdown(signal: string): Promise<void> {
-  console.log(`[indexer] shutting down (${signal})...`);
-  await Promise.race([Promise.all([exchange.stop(), registerLease.stop(), budgets.stop()]), sleep(5_000)]);
-  process.exit(0);
-}
-process.on("SIGINT", () => void shutdown("SIGINT"));
-process.on("SIGTERM", () => void shutdown("SIGTERM"));
+// SIGTERM / SIGINT (shutdown.ts): frees both leases and sends the last CU
+// counts, 5 s at most, then exits.
+installShutdown({
+  steps: [
+    { name: "exchange lease", run: () => exchange.stop() },
+    { name: "register lease", run: () => registerLease.stop() },
+    { name: "CU counter", run: () => budgets.stop() },
+  ],
+});
 
 loop();

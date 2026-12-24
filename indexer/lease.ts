@@ -32,7 +32,7 @@ export type Lease = {
   renew(): Promise<boolean>;
   /** Renews every ttl/3 until stop(). Never throws. */
   run(): Promise<void>;
-  /** Stops renewing and frees the lease. */
+  /** Stops renewing and frees the lease. Rejects if the row could not be freed: it then expires on its own. */
   stop(): Promise<void>;
 };
 
@@ -53,8 +53,9 @@ export function createLease(options: {
   let stopped = false;
   let had: boolean | null = null; // null: no answer yet, so the first state is always logged
   let generation = 0;
+  let renewing: Promise<boolean> | null = null;
 
-  async function renew(): Promise<boolean> {
+  async function attempt(): Promise<boolean> {
     if (stopped) return false;
     const attemptAt = now();
     // Held without a lapse since the last renewal? Otherwise another instance may have run meanwhile.
@@ -70,6 +71,14 @@ export function createLease(options: {
       console.error(`${label} lease ${name}: renewal failed:`, (error as Error).message);
     }
     return now() < heldUntil;
+  }
+
+  function renew(): Promise<boolean> {
+    const current = attempt().finally(() => {
+      if (renewing === current) renewing = null;
+    });
+    renewing = current;
+    return current;
   }
 
   return {
@@ -89,14 +98,12 @@ export function createLease(options: {
     async stop() {
       stopped = true;
       heldUntil = 0;
+      // A renewal in flight could re-take the row after the release: let it land first.
+      await renewing;
       if (had !== true) return;
       had = false;
-      try {
-        await store.releaseLease(name, holder);
-        console.log(`${label} lease ${name} released (${holder})`);
-      } catch {
-        // It expires on its own.
-      }
+      await store.releaseLease(name, holder);
+      console.log(`${label} lease ${name} released (${holder})`);
     },
   };
 }
