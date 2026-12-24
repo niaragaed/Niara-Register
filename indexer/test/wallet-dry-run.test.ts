@@ -17,14 +17,14 @@ import { fileURLToPath } from "node:url";
 import { PublicKey } from "@solana/web3.js";
 import type { JsonRpc } from "../exchange-rpc";
 import type { SignatureInfo } from "../solana-cursor";
-import type { WalletRecordRow } from "../wallet-classify";
+import { classifyTransaction, type AgentLimits, type WalletRecordRow } from "../wallet-classify";
 import { loadWalletConfig } from "../wallet-config";
 import type { WalletDb } from "../wallet-db";
-import type { RawWalletTransaction } from "../wallet-decode";
+import { createWalletDecoder, type RawWalletTransaction } from "../wallet-decode";
 import type { ProgramGuard } from "../wallet-guard";
 import { readManifest } from "../wallet-idl";
 import { createWalletSolanaSource } from "../wallet-solana";
-import { DAILY_CU_CAP, EXIT, parseArgs, privilegedKeyReason, runWalletDryRun, type DryRunDeps, type ReadClient, type ReadQuery } from "../scripts/wallet-dry-run";
+import { DAILY_CU_CAP, dryRunEnv, EXIT, KEY_FIELDS, parseArgs, privilegedKeyReason, recordKey, runWalletDryRun, type DryRunDeps, type ReadClient, type ReadQuery } from "../scripts/wallet-dry-run";
 
 let failures = 0;
 function check(c: boolean, d: string) {
@@ -132,11 +132,12 @@ function fakeReader(stored: StoredRow[], opts: { limitsFromStored?: boolean } = 
       const eqs: [string, unknown][] = [];
       const ins: [string, unknown[]][] = [];
       let gte: [string, number] | null = null;
+      let lt: [string, number] | null = null;
       let range: [number, number] | null = null;
       let single = false;
       const matching = () =>
         stored
-          .filter((r) => eqs.every(([c, v]) => r[c] === v) && ins.every(([c, vs]) => vs.includes(r[c])) && (!gte || Number(r[gte[0]]) >= gte[1]))
+          .filter((r) => eqs.every(([c, v]) => r[c] === v) && ins.every(([c, vs]) => vs.includes(r[c])) && (!gte || Number(r[gte[0]]) >= gte[1]) && (!lt || Number(r[lt[0]]) < lt[1]))
           .sort((a, b) => Number(a.slot) - Number(b.slot) || Number(a.id) - Number(b.id));
       const result = () => {
         if (single) {
@@ -151,6 +152,7 @@ function fakeReader(stored: StoredRow[], opts: { limitsFromStored?: boolean } = 
         eq: (c: string, v: unknown) => (calls.push("eq"), eqs.push([c, v]), q),
         in: (c: string, vs: unknown[]) => (calls.push("in"), ins.push([c, vs]), q),
         gte: (c: string, v: unknown) => (calls.push("gte"), (gte = [c, Number(v)]), q),
+        lt: (c: string, v: unknown) => (calls.push(`lt:${c}:${String(v)}`), (lt = [c, Number(v)]), q),
         order: () => (calls.push("order"), q),
         range: (a: number, b: number) => (calls.push("range"), (range = [a, b]), q),
         limit: () => (calls.push("limit"), q),
@@ -172,27 +174,34 @@ const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url")
 const jwt = (role: string) => `${b64({ alg: "HS256", typ: "JWT" })}.${b64({ iss: "supabase", role })}.sig`;
 const ENV = { SUPABASE_URL: "https://project.supabase.co", SUPABASE_READ_KEY: jwt("anon"), SOLANA_RPC_URL: "https://solana-devnet.g.alchemy.com/v2/testkey" };
 
-async function run(chain: ChainTx[], stored: StoredRow[], over: { env?: Record<string, string | undefined>; argv?: string[]; guard?: ProgramGuard; limitsFromStored?: boolean } = {}) {
+async function run(chain: ChainTx[], stored: StoredRow[], over: { env?: Record<string, string | undefined>; argv?: string[]; guard?: ProgramGuard; limitsFromStored?: boolean; dotenv?: Record<string, string> } = {}) {
   const rpc = chainRpc(chain);
   const db = fakeReader(stored, { limitsFromStored: over.limitsFromStored });
   const out: string[] = [];
   const err: string[] = [];
   const reports: { path: string; json: string }[] = [];
   let readers = 0;
+  let dotenvReads = 0;
+  const rpcUrls: string[] = [];
+  const readerArgs: string[] = [];
+  const env = over.env ?? ENV;
+  const envBefore = JSON.stringify(env);
   const deps: DryRunDeps = {
-    env: over.env ?? ENV,
+    env,
+    // Hermetic: never the real indexer/.env.
+    readDotenv: () => (dotenvReads++, { ...(over.dotenv ?? {}) }),
     argv: over.argv ?? [],
     out: (l) => out.push(l),
     err: (l) => err.push(l),
-    createRpc: () => rpc.rpc,
-    createReader: () => (readers++, db.reader),
+    createRpc: (url) => (rpcUrls.push(url), rpc.rpc),
+    createReader: (url, key) => (readers++, readerArgs.push(url, key), db.reader),
     writeReport: (path, json) => reports.push({ path, json }),
     sleep: async () => {},
     guard: over.guard ?? openGuard(),
     backoff: { attempts: 1, baseMs: 1, capMs: 1 },
   };
   const code = await runWalletDryRun(deps);
-  return { code, out, err, text: [...out, ...err].join("\n"), rpc, db, reports, readers: () => readers };
+  return { code, out, err, text: [...out, ...err].join("\n"), rpc, db, reports, readers: () => readers, dotenvReads: () => dotenvReads, rpcUrls, readerArgs, envUnchanged: JSON.stringify(env) === envBefore };
 }
 
 (async () => {
@@ -230,7 +239,7 @@ async function run(chain: ChainTx[], stored: StoredRow[], over: { env?: Record<s
     const calls = runs.flatMap((r) => r.db.calls);
     check(!calls.some((c) => c.startsWith("WRITE:")) && calls.length > 0, `zero insert / upsert / update / delete / rpc calls over ${runs.length} runs (${calls.length} read calls)`);
     check(calls.filter((c) => c.startsWith("from:")).every((c) => c === "from:wallet_records"), "the only table touched is wallet_records (no registro_checkpoints, no CU table)");
-    check(calls.every((c) => c.startsWith("from:") || ["select:*", "select:columns", "eq", "in", "gte", "order", "range", "limit", "maybeSingle"].includes(c)), "every call is a SELECT-family method");
+    check(calls.every((c) => c.startsWith("from:") || ["select:*", "select:columns", "eq", "in", "gte", "order", "range", "limit", "maybeSingle"].includes(c) || /^lt:slot:\d+$/.test(c)), "every call is a SELECT-family method");
     const limitsLookup = runs[1].db.calls.filter((c) => c === "maybeSingle").length;
     check(limitsLookup === 0, "agent limits seen earlier in the same run are not looked up in the database");
   }
@@ -307,6 +316,71 @@ async function run(chain: ChainTx[], stored: StoredRow[], over: { env?: Record<s
     const fromSlot = await run(agentOnly, truth.filter((x) => Number(x.slot) >= 102), { argv: ["--from-slot=102"], limitsFromStored: true });
     check(fromSlot.db.calls.includes("maybeSingle"), "starting mid-history, an agent never seen in the run is looked up in wallet_records (SELECT only)");
     check(!fromSlot.db.calls.some((c) => c.startsWith("WRITE:")), "…and still no write");
+  }
+
+  // ── lineage never reads the future ───────────────────────────────────────
+  {
+    // The chain holds only an agent update (its add is not on this chain): live, with an empty table, has no previous limits.
+    const updateOnly = [txAt("execute_update_agent_renewal", 102, sig(30))];
+    const liveUpdate = await liveRows(updateOnly);
+    const row = liveUpdate[0];
+    check(liveUpdate.length === 1 && row.kind === "agent_limits_changed" && row.details.previous_expires_at === undefined, "live: an agent update with no earlier record is agent_limits_changed");
+    const limits = row.details.limits as unknown as AgentLimits;
+    const earlierExpiry: AgentLimits = { ...limits, expires_at: String(BigInt(limits.expires_at) - 86_400n) };
+    // A LATER stored row of the same agent whose limits, taken as "previous", flip the update to agent_renewed.
+    const later = { ...asStored([row])[0], signature: sig(31), slot: 300, id: 900, kind: "agent_limits_changed", details: { ...row.details, limits: earlierExpiry } };
+    const flipped = await classifyTransaction(createWalletDecoder().decodeTransaction(updateOnly[0].tx!), { network: "solana-devnet", previousLimits: async () => earlierExpiry }, fixtures.program);
+    check(flipped[0].kind === "agent_renewed", "the planted later row would flip the update to agent_renewed if it were read as previous");
+    const r0 = await run(updateOnly, [...asStored(liveUpdate), later], { limitsFromStored: true });
+    const line = r0.out.find((l) => l.startsWith(`solana-devnet ${sig(30)}#`)) ?? "";
+    check(line.includes(" agent_limits_changed ") && /ALTERED 0/.test(r0.text), "from slot 0, a later stored agent update is not read: the derived kind equals the live indexer's (agent_limits_changed, ALTERED 0)");
+    check(r0.db.calls.filter((c) => c === "maybeSingle").length === 0 && !r0.db.calls.some((c) => c.startsWith("lt:")), "from slot 0, zero lineage reads reach the reader");
+    check(/FORGED 1 /.test(r0.text) && r0.text.includes(`FORGED  solana-devnet|${sig(31)}|`), "…and the planted later row is reported as FORGED");
+
+    // --from-slot=102: the lineage read is bounded by lt("slot", 102). Rows at 50 (earlier expiry) and at 102 and 150 (other limits).
+    const otherLimits: AgentLimits = { ...earlierExpiry, recipients: [...earlierExpiry.recipients, PublicKey.default.toBase58()] };
+    const base = asStored([row])[0];
+    const atFifty = { ...base, signature: sig(32), slot: 50, id: 10, kind: "agent_added", details: { ...row.details, limits: earlierExpiry } };
+    const atFrom = { ...base, signature: sig(33), slot: 102, ix_index: 5, id: 20, kind: "agent_limits_changed", details: { ...row.details, limits: otherLimits } };
+    const atLater = { ...base, signature: sig(34), slot: 150, id: 30, kind: "agent_limits_changed", details: { ...row.details, limits: otherLimits } };
+    const rN = await run(updateOnly, [atFifty, atFrom, atLater], { argv: ["--from-slot=102"], limitsFromStored: true });
+    const lineN = rN.out.find((l) => l.startsWith(`solana-devnet ${sig(30)}#`)) ?? "";
+    check(rN.db.calls.includes("lt:slot:102") && rN.db.calls.filter((c) => c === "maybeSingle").length === 1, 'from slot 102, the lineage read carries lt("slot", 102)');
+    check(lineN.includes(" agent_renewed "), "from slot 102, the rows at slots 102 and 150 are ignored: the previous limits come from slot 50 (agent_renewed)");
+    check(!rN.db.calls.some((c) => c.startsWith("WRITE:")), "…and still no write");
+  }
+
+  // ── .env: only SOLANA_RPC_URL, never a secret ───────────────────────────
+  {
+    const serviceKey = "service-role-key-from-dotenv-0123456789";
+    const shell = { SUPABASE_URL: ENV.SUPABASE_URL, SUPABASE_READ_KEY: ENV.SUPABASE_READ_KEY };
+    const file = { SUPABASE_SERVICE_ROLE_KEY: serviceKey, SOLANA_RPC_URL: "https://solana-devnet.g.alchemy.com/v2/filekey", WALLET_SOLANA_DISABLED: "1", ALCHEMY_API_KEY: "alchemy-from-dotenv" };
+    const r = await run(chain, truth, { env: shell, dotenv: file });
+    check(r.code === EXIT.ok, `a .env holding SUPABASE_SERVICE_ROLE_KEY + SOLANA_RPC_URL runs, not refused (exit ${r.code})`);
+    check(r.dotenvReads() === 1 && r.rpcUrls[0] === file.SOLANA_RPC_URL, "with no SOLANA_RPC_URL in the shell, the RPC URL comes from .env");
+    const everything = [r.text, ...r.readerArgs, ...r.rpcUrls].join("\n");
+    check(!everything.includes(serviceKey) && !everything.includes("alchemy-from-dotenv"), "the .env service key (and any other .env value) never reaches the reader, the RPC or any output");
+    check(r.envUnchanged && !("SUPABASE_SERVICE_ROLE_KEY" in shell) && !("SOLANA_RPC_URL" in shell), "deps.env is not mutated: nothing from .env is merged into it");
+    const built = dryRunEnv(shell, () => file);
+    check(JSON.stringify(Object.keys(built).sort()) === JSON.stringify(["SOLANA_RPC_URL", "SUPABASE_READ_KEY", "SUPABASE_URL"]), "the run's env holds SUPABASE_URL, SUPABASE_READ_KEY and SOLANA_RPC_URL only");
+    check(!Object.values(built).includes(serviceKey) && built.WALLET_SOLANA_DISABLED === undefined, "WALLET_* and every other .env variable are ignored (only SOLANA_RPC_URL is taken from the file)");
+    const withWallet = dryRunEnv({ ...shell, WALLET_SOLANA_SIGNATURE_LIMIT: "500", OTHER_SECRET: "x" }, () => ({}));
+    check(withWallet.WALLET_SOLANA_SIGNATURE_LIMIT === "500" && !("OTHER_SECRET" in withWallet), "WALLET_* come from the shell; other shell variables are not passed on");
+
+    const shellKey = await run(chain, truth, { env: { ...ENV, SUPABASE_SERVICE_ROLE_KEY: "exported-in-the-shell" }, dotenv: { SOLANA_RPC_URL: file.SOLANA_RPC_URL } });
+    check(shellKey.code === EXIT.refused && shellKey.dotenvReads() === 0 && shellKey.readers() === 0, "a service key exported in the shell still refuses (exit 2), before .env is read");
+    check(!shellKey.text.includes("exported-in-the-shell"), "…and the refusal does not print it");
+
+    const shellWins = await run(chain, truth, { env: ENV, dotenv: { SOLANA_RPC_URL: file.SOLANA_RPC_URL } });
+    check(shellWins.code === EXIT.ok && shellWins.rpcUrls[0] === ENV.SOLANA_RPC_URL && shellWins.dotenvReads() === 0, "SOLANA_RPC_URL in the shell wins over the file (.env not even read)");
+    const emptyShell = await run(chain, truth, { env: { ...ENV, SOLANA_RPC_URL: "" }, dotenv: { SOLANA_RPC_URL: file.SOLANA_RPC_URL } });
+    check(emptyShell.code === EXIT.ok && emptyShell.rpcUrls[0] === file.SOLANA_RPC_URL, "an empty SOLANA_RPC_URL in the shell counts as unset");
+  }
+
+  // ── the compared fields and the key ─────────────────────────────────────
+  {
+    check(JSON.stringify(KEY_FIELDS) === JSON.stringify(["network", "signature", "ix_index", "inner_index"]), "the key is (network, signature, ix_index, inner_index), the table's unique constraint");
+    check(recordKey(live[0]) === `${live[0].network}|${live[0].signature}|${live[0].ix_index}|${live[0].inner_index}`, "recordKey is built from KEY_FIELDS");
   }
 
   // ── from-slot ───────────────────────────────────────────────────────────

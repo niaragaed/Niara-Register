@@ -27,6 +27,17 @@
  * is charged on the indexer's own CU meter (in memory); the run stops at
  * --max-cu.
  *
+ * Environment: the script never loads .env into process.env. It reads, from
+ * the shell, SUPABASE_URL, SUPABASE_READ_KEY, SOLANA_RPC_URL and the WALLET_*
+ * variables. Only when SOLANA_RPC_URL is not set in the shell, it is taken from
+ * indexer/.env (parsed, nothing else from that file is used), so a .env that
+ * also holds the indexer's service-role key can stay where it is.
+ *
+ * Agent lineage (agent_renewed vs agent_limits_changed needs the agent's
+ * previous limits): from slot 0 the run itself holds every earlier record, so
+ * the database is never asked; with --from-slot=N only rows strictly before
+ * slot N are read, never a row the run is about to re-derive.
+ *
  * USAGE (from indexer/):
  *   SUPABASE_URL=https://<project>.supabase.co \
  *   SUPABASE_READ_KEY=<publishable key> \
@@ -38,10 +49,11 @@
  * 3 the program guard is not open; 4 --max-cu reached (incomplete, nothing
  * compared); 5 unexpected error.
  */
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createClient } from "@supabase/supabase-js";
+import { parse as parseDotenv } from "dotenv";
 import { createCuMeter, isBudgetPaused, meteredJsonRpc } from "../cu-budget";
 import { createJsonRpc, type JsonRpc } from "../exchange-rpc";
 import { checkAlchemyRpc } from "../rpc-guard";
@@ -69,6 +81,7 @@ export type ReadQuery = PromiseLike<DbResult> & {
   eq(column: string, value: unknown): ReadQuery;
   in(column: string, values: unknown[]): ReadQuery;
   gte(column: string, value: unknown): ReadQuery;
+  lt(column: string, value: unknown): ReadQuery;
   order(column: string, options?: { ascending?: boolean }): ReadQuery;
   range(from: number, to: number): ReadQuery;
   limit(count: number): ReadQuery;
@@ -97,8 +110,16 @@ export function privilegedKeyReason(env: Record<string, string | undefined>): st
   return null;
 }
 
-/** The read-only WalletDb the source runs on: nothing is written anywhere. */
-export function createDryRunDb(reader: ReadClient) {
+/**
+ * The read-only WalletDb the source runs on: nothing is written anywhere.
+ *
+ * previousAgentLimits never reads a row at or after `fromSlot`: the table
+ * already holds the records this run re-derives, and reading them would make
+ * the check circular (a later update could turn agent_limits_changed into
+ * agent_renewed or back). From slot 0 every earlier record is in this run and
+ * the source's own cache answers, so the database is not asked at all.
+ */
+export function createDryRunDb(reader: ReadClient, opts: { fromSlot: number }) {
   const rows = new Map<string, WalletRecordRow>();
   const cursor = { slot: -1, signature: null as string | null };
   const db: WalletDb = {
@@ -119,6 +140,7 @@ export function createDryRunDb(reader: ReadClient) {
       }
     },
     async previousAgentLimits(network, wallet, agent) {
+      if (opts.fromSlot <= 0) return null;
       const { data, error } = await reader
         .from("wallet_records")
         .select("details")
@@ -126,6 +148,7 @@ export function createDryRunDb(reader: ReadClient) {
         .eq("wallet", wallet)
         .eq("agent", agent)
         .in("kind", AGENT_LIMIT_KINDS)
+        .lt("slot", opts.fromSlot)
         .order("slot", { ascending: false })
         .order("id", { ascending: false })
         .limit(1)
@@ -154,9 +177,13 @@ export async function readStoredRecords(reader: ReadClient, network: string, fro
 
 // ── reconciliation ───────────────────────────────────────────────────────────
 
+/** The unique key of wallet_records: these fields identify a row, every other field is compared. */
+export const KEY_FIELDS = ["network", "signature", "ix_index", "inner_index"] as const;
+type KeyField = (typeof KEY_FIELDS)[number];
+
 export const recordKey = (r: object) => {
   const k = r as Record<string, unknown>;
-  return `${String(k.network)}|${String(k.signature)}|${String(k.ix_index)}|${String(k.inner_index)}`;
+  return KEY_FIELDS.map((f) => String(k[f])).join("|");
 };
 
 /** Sorted-key JSON, so jsonb's key order does not matter. */
@@ -177,8 +204,14 @@ function sameAmount(derived: string | null, stored: unknown): boolean {
   return typeof stored === "number" ? Number(derived) === stored : String(stored) === derived;
 }
 
-/** The compared fields (everything but the key and the database's own id / indexed_at). */
-const COMPARE: Record<string, (derived: WalletRecordRow, stored: DbRow) => boolean> = {
+type Comparator = (derived: WalletRecordRow, stored: DbRow) => boolean;
+
+/**
+ * The compared fields: every field of WalletRecordRow but the key (the
+ * database's own id / indexed_at are not row fields). `satisfies` makes tsc
+ * fail when a field is added to WalletRecordRow without a comparison here.
+ */
+const COMPARE = {
   slot: (d, s) => asNumber(d.slot) === asNumber(s.slot),
   block_time: (d, s) => Date.parse(d.block_time) === Date.parse(String(s.block_time)),
   testnet: (d, s) => d.testnet === s.testnet,
@@ -201,7 +234,7 @@ const COMPARE: Record<string, (derived: WalletRecordRow, stored: DbRow) => boole
   args: (d, s) => canonical(d.args) === canonical(s.args),
   accounts: (d, s) => canonical(d.accounts) === canonical(s.accounts),
   events: (d, s) => canonical(d.events) === canonical(s.events),
-};
+} satisfies Record<Exclude<keyof WalletRecordRow, KeyField>, Comparator>;
 
 export type Reconciliation = {
   forged: string[];
@@ -252,8 +285,13 @@ export function parseArgs(argv: string[]): Args | { error: string } {
 
 // ── the run ──────────────────────────────────────────────────────────────────
 
+type Env = Record<string, string | undefined>;
+
 export type DryRunDeps = {
-  env: Record<string, string | undefined>;
+  /** The real environment (the shell): checked for service-role keys, then only the variables below are taken from it. */
+  env: Env;
+  /** indexer/.env, parsed; only SOLANA_RPC_URL is used, and only when the shell does not set it. */
+  readDotenv(): Record<string, string>;
   argv: string[];
   out(line: string): void;
   err(line: string): void;
@@ -268,16 +306,31 @@ export type DryRunDeps = {
 
 const sortRows = (a: WalletRecordRow, b: WalletRecordRow) => a.slot - b.slot || a.signature.localeCompare(b.signature) || a.ix_index - b.ix_index || a.inner_index - b.inner_index;
 
+/**
+ * The only variables the run sees, built one by one: SUPABASE_URL and
+ * SUPABASE_READ_KEY from the shell, the WALLET_* variables from the shell, and
+ * SOLANA_RPC_URL from the shell or, when it is not set there, from .env. Never
+ * the whole environment, never anything else from .env.
+ */
+export function dryRunEnv(shell: Env, readDotenv: () => Record<string, string>): Env {
+  const env: Env = { SUPABASE_URL: shell.SUPABASE_URL, SUPABASE_READ_KEY: shell.SUPABASE_READ_KEY };
+  for (const [name, value] of Object.entries(shell)) if (name.startsWith("WALLET_")) env[name] = value;
+  env.SOLANA_RPC_URL = shell.SOLANA_RPC_URL || readDotenv().SOLANA_RPC_URL || undefined;
+  return env;
+}
+
 /** Returns the process exit code. */
 export async function runWalletDryRun(deps: DryRunDeps): Promise<number> {
-  const { env, out, err } = deps;
+  const { out, err } = deps;
   const refuse = (message: string) => {
     err(`[wallet-dry-run] refused: ${message}`);
     return EXIT.refused;
   };
 
-  const unsafe = privilegedKeyReason(env);
+  // On the real environment: a service-role key exported in the shell refuses the run.
+  const unsafe = privilegedKeyReason(deps.env);
   if (unsafe) return refuse(`${unsafe}. This check is read-only and must run with the public key only: unset it and use SUPABASE_READ_KEY.`);
+  const env = dryRunEnv(deps.env, deps.readDotenv);
   const parsed = parseArgs(deps.argv);
   if ("error" in parsed) return refuse(parsed.error);
   const url = env.SUPABASE_URL;
@@ -294,7 +347,7 @@ export async function runWalletDryRun(deps: DryRunDeps): Promise<number> {
   if (refusal) return refuse(`${refusal.reason} variable=${cfg.rpcVariable} host=${refusal.host ?? "-"} (the Wallet reads ${cfg.network} through its Alchemy endpoint only)`);
 
   const reader = deps.createReader(url, key);
-  const { db, rows } = createDryRunDb(reader);
+  const { db, rows } = createDryRunDb(reader, { fromSlot: parsed.fromSlot });
   // A fixed clock: the meter never rolls over to a new day in the middle of the run.
   const startedAt = Date.now();
   const meter = createCuMeter({ network: cfg.network, dailyBudget: parsed.maxCu, now: () => startedAt, log: { info: out, warn: err, error: err } });
@@ -393,11 +446,12 @@ function isMain(): boolean {
 
 if (isMain()) {
   (async () => {
-    // The mask for keys in log lines, and .env (the RPC URL), only when run as a command.
+    // The mask for keys in log lines, only when run as a command. .env is not loaded: see readDotenv.
     await import("../safe-log");
-    await import("dotenv/config");
+    const dotenvPath = join(dirname(fileURLToPath(import.meta.url)), "..", ".env");
     const code = await runWalletDryRun({
       env: process.env,
+      readDotenv: () => (existsSync(dotenvPath) ? parseDotenv(readFileSync(dotenvPath)) : {}),
       argv: process.argv.slice(2),
       out: (l) => console.log(l),
       err: (l) => console.error(l),
