@@ -7,20 +7,21 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "tsx tests/commitments.test.ts && tsx tests/commit-reveal.test.ts && tsx tests/contents-der.test.ts && tsx tests/pades.test.ts && tsx tests/eu.test.ts && tsx tests/wallet-ledger.test.ts && tsx --conditions=react-server tests/vc.test.ts",
-    "trust:eu": "node scripts/fetch-eu-trusted-lists.mjs"
+    "test": "tsx tests/commitments.test.ts && tsx tests/commit-reveal.test.ts && tsx tests/contents-der.test.ts && tsx tests/pades.test.ts && tsx tests/pades-oid.test.ts && tsx tests/eu.test.ts && tsx tests/wallet-ledger.test.ts && tsx tests/wallet-deps.test.ts && tsx --conditions=react-server tests/vc.test.ts",
+    "trust:eu": "node scripts/fetch-eu-trusted-lists.mjs",
+    "audit:prod": "npm audit --omit=dev --audit-level=low"
   },
   "dependencies": {
     "@noble/curves": "^1.9.7",
     "@solana/web3.js": "^1.99.0",
     "@supabase/ssr": "^0.12.5",
     "@supabase/supabase-js": "^2.112.4",
-    "@walletconnect/ethereum-provider": "2.26.0",
+    "@walletconnect/ethereum-provider": "2.26.2",
     "asn1js": "^3.1.0",
-    "ethers": "^6.17.0",
+    "ethers": "^6.18.0",
     "jose": "^6.2.13",
-    "next": "16.3.8",
-    "node-forge": "^1.4.0",
+    "next": "16.5.3",
+    "node-forge": "^1.4.5",
     "pdf-lib": "^1.17.1",
     "pkijs": "^3.4.3",
     "react": "19.2.8",
@@ -36,11 +37,27 @@
     "@types/react-dom": "^19",
     "@xmldom/xmldom": "^0.9.12",
     "eslint": "^9",
-    "eslint-config-next": "16.3.8",
+    "eslint-config-next": "16.5.3",
     "tailwindcss": "^4",
     "tsx": "^4.23.15",
     "typescript": "^5",
     "xml-crypto": "^6.4.0",
     "xpath": "^0.0.35"
+  },
+  "overrides": {
+    "jayson": "^5.1.0",
+    "ws@^8": "^8.23.0",
+    "ws@^7": {
+      ".": "^7.5.14",
+      "utf-8-validate": "^6.0.0"
+    },
+    "es-toolkit@^1": "^1.53.1",
+    "@reown/appkit": {
+      "semver": "^7.8.6"
+    },
+    "@reown/appkit-wallet": {
+      "zod": "^4.6.6"
+    },
+    "@coinbase/cdp-sdk": "^1.65.0"
   }
 }

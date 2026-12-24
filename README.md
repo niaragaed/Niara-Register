@@ -160,6 +160,16 @@ npm test                           # offline tests + one cycle against Solana de
 
 Apply `supabase/schema.sql` and every `supabase/migrations_0*.sql` file, in order, before starting the indexer.
 
+## Dependency audit
+
+Before every release, run `npm run audit:prod` (`npm audit --omit=dev --audit-level=low`) here and in `indexer/`: both must report 0 vulnerabilities. It needs the network, so it is not part of `npm test`. How to fix a finding, and the `jayson` and `ws` entries of `overrides`, are explained in [`indexer/README.md`](indexer/README.md#dependency-audit). The other entries here:
+
+- `es-toolkit`: WalletConnect pins older 1.x versions.
+- `semver` under `@reown/appkit`, and `zod` 4 under `@reown/appkit-wallet`, which pins zod 3.22.4. `@reown/appkit-wallet` uses zod only for the messages of Reown's embedded email/social wallet, which this site does not load.
+- `@coinbase/cdp-sdk`: the first releases that use zod 4 themselves.
+
+`tests/wallet-deps.test.ts` loads these packages and checks their schemas against verdicts recorded with zod 3. Drop an entry when the package that pins the old version moves past it.
+
 ## Naming
 
 Code, comments, docs and logs are in English. A few names stay in Portuguese because they are external interfaces: on-chain contract, event and field names (`RegistroAssinaturas`, `DocumentoRegistrado`, `OfertaCaptacao`, `Aporte`...), Supabase table and column names (`registro_transacoes`, `tipo_evento`, `ocorrido_em`...), the keys of the stored `dados` JSON, values already stored in the database (`tipo_evento`, `descricao`, `fonte`, `status`), and the indexer's environment variables. The Portuguese UI copy in `lib/i18n/dictionaries.ts` is the Brazilian version of the site.
