@@ -23,6 +23,9 @@ logs each outcome. No migration, no new secret, no change to the site.
 
 ## 1. Before the deploy: Railway settings
 
+**Recorded on 2026-12-24:** `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=15` was set, and the
+service had no custom start command.
+
 1. **Variables:** set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=15`. It is the time between
    SIGTERM and SIGKILL, and the shutdown needs up to 5 s of it.
 2. **Settings → Deploy → Custom Start Command:** it must be **empty**. A start command
@@ -49,8 +52,9 @@ release.
 
 ## 3. Prove the handover on the following deploy
 
-The next deploy is the first one whose outgoing instance has this code. A redeploy of the
-same commit is enough (Railway → Deployments → Redeploy).
+The next deploy is the first one whose outgoing instance has this code. That is the deploy
+of the Node version policy commit ("Node version policy checked by a test"): **it is the one
+that proves the handover.**
 
 Outgoing instance (the order of the outcome lines varies):
 

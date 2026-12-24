@@ -401,6 +401,31 @@ This process must always be running (a `while (true)` polling loop). It is not s
 
 Whichever option you choose, set the same variables as the `.env` file in the service environment.
 
+## Node version
+
+The image pins Node by **exact version and digest** ([`Dockerfile`](Dockerfile)): `node:x.y.z-bookworm-slim@sha256:…`. Never use a floating tag (`22`, `22-bookworm-slim`, `lts`): a rebuild could change the runtime with no commit and no test. `package.json` declares `"engines": { "node": "^22.20.0 || >=24.5.0" }`, the same as the Exchange engine, and `test/container.test.ts` fails when `FROM` is not pinned this way or is outside that range.
+
+- **Security releases:** repin on every Node security release of the line in use ([announcements](https://nodejs.org/en/blog/vulnerability)).
+- **End of Node 22:** its support ends on **2027-04-30** ([release schedule](https://github.com/nodejs/Release)). Move to Node 26 LTS together with the Exchange engine, right after the E4d window and before that date.
+
+Steps of an upgrade or repin:
+
+1. Read the **index digest** of the new tag from the registry (the multi-platform one, not a single platform's). With Docker, `docker buildx imagetools inspect node:x.y.z-bookworm-slim` prints it as `Digest`. Without Docker:
+
+   ```bash
+   TOKEN=$(curl -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/node:pull" | node -pe 'JSON.parse(require("fs").readFileSync(0)).token')
+   curl -sI -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.oci.image.index.v1+json" \
+     https://registry-1.docker.io/v2/library/node/manifests/x.y.z-bookworm-slim | grep -i docker-content-digest
+   ```
+
+   The official tag is rebuilt when its Debian base changes, so the same version gets a new digest over time. An older index digest keeps resolving to the older build; repinning to the new one picks up those base updates.
+
+2. Put the version and the digest in `FROM`.
+3. Full gate: `npx tsc --noEmit && npm test` here; `npm run lint -- --max-warnings=0 && npm test && npm run build` at the repository root.
+4. SIGTERM test on Linux (or WSL) with the **new** version: `npx tsx test/container.test.ts`.
+5. Deploy.
+6. Check the handover in the logs: the old instance releases both leases and the new one takes them ([`docs/deploy-r3e.md`](docs/deploy-r3e.md), step 3).
+
 ## Polling interval
 
 The network profile sets it (see [Network profiles](#network-profiles-profilests)). On testnet an idle chain is polled every 5 min, and a chain with activity every 30 s. Each EVM tick costs one `eth_blockNumber` and one `eth_getLogs` per chain, and each Solana tick one `getSignaturesForAddress` per Solana source, so the interval sets the monthly Alchemy usage.

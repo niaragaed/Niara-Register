@@ -4,6 +4,9 @@
   "private": true,
   "description": "Long-running worker that reads real events from niara-contracts-PMEs and RegistroAssinaturas on Sepolia (plus the extra EVM testnets) and from the niara-register-solana and niara-pmes-solana programs on Solana devnet, plus the v2 registry/receipts and transferable records, and writes them to the Niara-Register Postgres.",
   "type": "module",
+  "engines": {
+    "node": "^22.20.0 || >=24.5.0"
+  },
   "scripts": {
     "start": "tsx index.ts",
     "dev": "tsx watch index.ts",
@@ -18,6 +21,7 @@
   },
   "devDependencies": {
     "@types/node": "^20.17.9",
+    "esbuild": "0.28.2",
     "typescript": "^5.7.2"
   }
 }
