@@ -286,6 +286,7 @@ If the key's Alchemy app restricts networks, enable each network above in the Al
 `npm test` runs every file in `test/` listed in `package.json`. **No test calls an RPC**: every chain is a mock.
 
 - **`lease.test.ts`** tests the single active indexer with an in-memory lease that follows `exchange_indexer_try_lease`: with two instances only the holder's chain loop ticks; when the holder stops, the lease moves and the other polls; a holder that dies is replaced only after the TTL; a holder that cannot renew stops before the row expires; and the cursors are re-read each time the lease is taken.
+- **`web3-jayson.test.ts`** runs a real `@solana/web3.js` `Connection` against a local mock on 127.0.0.1, one success and one JSON-RPC error: web3.js 1.x was written for jayson 4 and the overrides give it jayson 5.
 - **`shutdown.test.ts`** tests the shutdown sequence: every step runs, one failing does not stop the others, a hung one is abandoned at the limit, a second signal is ignored; and that the lease release and the last CU flush report a failure instead of hiding it.
 - **`container.test.ts`** checks the `Dockerfile`: `CMD` in exec form with neither npm nor a shell, and the copied files against the import graph of `index.ts`. It then runs the exact `CMD` argv on a fixture and sends it SIGTERM. Windows has no SIGTERM, so that part prints `SKIPPED (win32)` there; run it on Linux or WSL.
 - **`cu-plan.test.ts`** tests the budgets derived from the monthly envelope: the arithmetic, the busy-day projection and daily budget per chain, a full busy day through a meter (no warning, no pause), and the monthly allocation guard (pace warning, 80% warning, every chain paused at 100%, resumed next month).
@@ -425,6 +426,23 @@ Steps of an upgrade or repin:
 4. SIGTERM test on Linux (or WSL) with the **new** version: `npx tsx test/container.test.ts`.
 5. Deploy.
 6. Check the handover in the logs: the old instance releases both leases and the new one takes them ([`docs/deploy-r3e.md`](docs/deploy-r3e.md), step 3).
+
+## Dependency audit
+
+Run it here **and** at the repository root before every release; both must report 0 vulnerabilities:
+
+```bash
+npm run audit:prod                 # npm audit --omit=dev --audit-level=low
+```
+
+It asks the npm registry, so it needs the network and is not part of `npm test`. Fix what it reports with an upgrade or a narrow entry in `overrides`; never with `npm audit fix --force`, an ignore list or a higher `--audit-level`. Then `npm ls --all` must report nothing `invalid`.
+
+The current `overrides`:
+
+- `jayson` 5: `@solana/web3.js` 1.x asks for jayson 4, which brings vulnerable `stream-json` and `uuid`. Remove it with web3.js 1.x.
+- `ws` 7 and 8: the first releases with the pong memory-exhaustion fix. `ws` 7 declares `utf-8-validate` 5 as an optional peer, but the tree has 6 (from `rpc-websockets`), which exports the same function; the nested entry says so. Keep `ws@^8` first: `isomorphic-ws` accepts any `ws`, npm 10 (the image's) gives it the first entry that matches, and with `ws@^7` first `npm ci` refuses the lockfile.
+
+After changing an override, run `npm ci` with the image's npm version too, not only with the local one: they resolve overrides differently.
 
 ## Polling interval
 
