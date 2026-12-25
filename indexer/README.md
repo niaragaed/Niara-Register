@@ -429,13 +429,14 @@ Steps of an upgrade or repin:
 
 ## Dependency audit
 
-Run it here **and** at the repository root before every release; both must report 0 vulnerabilities:
+Run both audits here **and** at the repository root before every release; both must report 0 vulnerabilities:
 
 ```bash
 npm run audit:prod                 # npm audit --omit=dev --audit-level=low
+npm run audit:all                  # npm audit --audit-level=low, dev dependencies included
 ```
 
-It asks the npm registry, so it needs the network and is not part of `npm test`. Fix what it reports with an upgrade or a narrow entry in `overrides`; never with `npm audit fix --force`, an ignore list or a higher `--audit-level`. Then `npm ls --all` must report nothing `invalid`.
+They ask the npm registry, so they need the network and are not part of `npm test`. Fix what they report with an upgrade or a narrow entry in `overrides`; never with `npm audit fix --force`, an ignore list or a higher `--audit-level`. Then `npm ls --all` must report nothing `invalid`.
 
 The current `overrides`:
 

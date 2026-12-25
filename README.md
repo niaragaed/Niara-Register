@@ -162,7 +162,7 @@ Apply `supabase/schema.sql` and every `supabase/migrations_0*.sql` file, in orde
 
 ## Dependency audit
 
-Before every release, run `npm run audit:prod` (`npm audit --omit=dev --audit-level=low`) here and in `indexer/`: both must report 0 vulnerabilities. It needs the network, so it is not part of `npm test`. How to fix a finding, and the `jayson` and `ws` entries of `overrides`, are explained in [`indexer/README.md`](indexer/README.md#dependency-audit). The other entries here:
+Before every release, run `npm run audit:prod` (`npm audit --omit=dev --audit-level=low`) and `npm run audit:all` (`npm audit --audit-level=low`, dev dependencies included) here and in `indexer/`: both audits must report 0 vulnerabilities. They need the network, so they are not part of `npm test`. How to fix a finding, and the `jayson` and `ws` entries of `overrides`, are explained in [`indexer/README.md`](indexer/README.md#dependency-audit). The other entries here:
 
 - `es-toolkit`: WalletConnect pins older 1.x versions.
 - `semver` under `@reown/appkit`, and `zod` 4 under `@reown/appkit-wallet`, which pins zod 3.22.4. `@reown/appkit-wallet` uses zod only for the messages of Reown's embedded email/social wallet, which this site does not load.

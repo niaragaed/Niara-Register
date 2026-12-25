@@ -9,7 +9,8 @@
     "lint": "eslint",
     "test": "tsx tests/commitments.test.ts && tsx tests/commit-reveal.test.ts && tsx tests/contents-der.test.ts && tsx tests/pades.test.ts && tsx tests/pades-oid.test.ts && tsx tests/eu.test.ts && tsx tests/wallet-ledger.test.ts && tsx tests/wallet-deps.test.ts && tsx --conditions=react-server tests/vc.test.ts",
     "trust:eu": "node scripts/fetch-eu-trusted-lists.mjs",
-    "audit:prod": "npm audit --omit=dev --audit-level=low"
+    "audit:prod": "npm audit --omit=dev --audit-level=low",
+    "audit:all": "npm audit --audit-level=low"
   },
   "dependencies": {
     "@noble/curves": "^1.9.7",
