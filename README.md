@@ -145,7 +145,7 @@ Web app: create `.env.local` with `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPAB
 ```bash
 npm install
 npm run dev                        # http://localhost:3000
-npm test                           # hash recipes, PAdES ICP-Brasil and EU (OpenSSL/qpdf if installed), credentials
+npm test                           # hash recipes, PAdES ICP-Brasil and EU (OpenSSL/qpdf if installed), certificate files (.p12), credentials
 npm run trust:eu                   # refresh public/trust/eu-trusted-cas.json from the EU trusted lists
 ```
 
