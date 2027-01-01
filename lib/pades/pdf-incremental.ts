@@ -17,12 +17,21 @@ import {
   PDFArray,
   PDFDict,
   PDFDocument,
+  PDFHexString,
   PDFName,
   PDFNumber,
   PDFRef,
   PDFString,
   type PDFObject,
 } from "pdf-lib";
+
+/**
+ * A PDF text string. PDFString.of() escapes nothing and this file is written
+ * one byte per character, so only plain ASCII without "(", ")" and "\\" goes in
+ * as it is; the rest is UTF-16BE in hex.
+ */
+const textString = (s: string) =>
+  (/^[ -'*-[\]-~]*$/.test(s) ? PDFString.of(s) : PDFHexString.fromText(s)).toString();
 
 /** Bytes reserved for the CMS signature; the hex placeholder is twice that. */
 export const DEFAULT_SIGNATURE_SPACE = 24_576;
@@ -147,9 +156,9 @@ export async function prepareSignatureField(
   const space = opts.signatureSpace ?? DEFAULT_SIGNATURE_SPACE;
   const contentsPlaceholder = "<" + "0".repeat(space * 2) + ">";
   const extra: string[] = [];
-  if (opts.signerName) extra.push(`/Name ${PDFString.of(opts.signerName).toString()}`);
-  if (opts.reason) extra.push(`/Reason ${PDFString.of(opts.reason).toString()}`);
-  if (opts.location) extra.push(`/Location ${PDFString.of(opts.location).toString()}`);
+  if (opts.signerName) extra.push(`/Name ${textString(opts.signerName)}`);
+  if (opts.reason) extra.push(`/Reason ${textString(opts.reason)}`);
+  if (opts.location) extra.push(`/Location ${textString(opts.location)}`);
   const sigDict =
     `<<\n/Type /Sig\n/Filter /${opts.filter ?? "PBAD_PAdES"}\n/SubFilter /${opts.subFilter ?? "PBAD.PAdES"}\n` +
     `${BYTE_RANGE_PLACEHOLDER}\n/Contents ${contentsPlaceholder}\n` +

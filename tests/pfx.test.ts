@@ -10,7 +10,8 @@
  *     GHSA-gf9w-p28v-g2cc (node-forge < 1.4.6), is refused;
  *   - an RSA file, an EC file and files with a full chain, also one that mixes
  *     RSA and EC, sign a PDF that inspectPdfSignatures accepts, and a PDF
- *     changed afterwards is refused.
+ *     changed afterwards is refused; the name and reason in the PDF read back
+ *     as given, with any character.
  * Run: npm test
  */
 import assert from "node:assert/strict";
@@ -18,7 +19,7 @@ import { createHash } from "node:crypto";
 import forge from "node-forge";
 import * as asn1js from "asn1js";
 import * as pkijs from "pkijs";
-import { PDFDocument, StandardFonts } from "pdf-lib";
+import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFString, StandardFonts } from "pdf-lib";
 import { MissingMacError, openPfx, WrongPasswordError } from "../lib/pades/signers";
 import { signPdf } from "../lib/pades/sign";
 import { inspectPdfSignatures } from "../lib/pades/inspect";
@@ -258,6 +259,15 @@ async function makePdf(): Promise<Uint8Array> {
   return doc.save({ useObjectStreams: false });
 }
 
+/** A text of the signature dictionary, as a PDF reader shows it. */
+async function signatureText(pdf: Uint8Array, key: "Name" | "Reason"): Promise<string> {
+  const { catalog } = await PDFDocument.load(pdf);
+  const fields = catalog.lookup(PDFName.of("AcroForm"), PDFDict).lookup(PDFName.of("Fields"), PDFArray);
+  const value = fields.lookup(0, PDFDict).lookup(PDFName.of("V"), PDFDict).lookup(PDFName.of(key));
+  assert.ok(value instanceof PDFString || value instanceof PDFHexString, `/${key} is a text`);
+  return value.decodeText();
+}
+
 /** A trust list with `root` as its only CA, so that a chain can end in it. */
 function trustOnly(root: Issued): EuTrustList {
   return {
@@ -287,7 +297,12 @@ async function testSigning(label: string, framework: FrameworkId, leaf: Issued, 
   assert.equal(signer.summary.subject, leaf.name);
   assert.deepEqual(Buffer.from(signer.certificate), leaf.der, `${label}: certificate byte for byte`);
   assert.deepEqual(signer.chain.map((c) => Buffer.from(c)), chain.map((c) => c.der), `${label}: whole chain kept`);
-  const signed = await signPdf(await makePdf(), signer, { signerName: signer.summary.subject }, framework);
+  // Parentheses and "\\" have a meaning in a PDF string, and the low byte of
+  // U+0129 is ")".
+  const reason = "a) Cl\u00e1usula \\ \u0141\u0129";
+  const signed = await signPdf(await makePdf(), signer, { signerName: signer.summary.subject, reason }, framework);
+  assert.equal(await signatureText(signed, "Name"), leaf.name, `${label}: /Name`);
+  assert.equal(await signatureText(signed, "Reason"), reason, `${label}: /Reason`);
 
   const root = chain.at(-1);
   const inspect = async (pdf: Uint8Array, trusted = root) => {
@@ -325,11 +340,12 @@ async function main() {
     issue("Test RSA CA", "rsa", true, rsaRoot),
     issue("Test EC CA", "P-256", true, ecRoot),
   ]);
-  const [rsa, ec, rsaUnderEc, ecUnderRsa] = await Promise.all([
+  const [rsa, ec, rsaUnderEc, ecUnderRsa, accented] = await Promise.all([
     issue("RSA HOLDER TEST", "rsa", false, rsaCa),
     issue("EC HOLDER TEST", "P-256", false, ecCa),
     issue("RSA HOLDER UNDER EC CA", "rsa", false, ecCa),
     issue("EC HOLDER UNDER RSA CA", "P-256", false, rsaCa),
+    issue("JO\u00c3O \u0141UKASZ \u0128\u0129:123", "rsa", false, rsaCa),
   ]);
 
   await testRefusals("RSA file", rsa);
@@ -345,6 +361,7 @@ async function main() {
   await testSigning("RSA file with its full chain", "br-icp", rsa, [rsaCa, rsaRoot], ecRoot);
   await testSigning("EC file with its full chain", "eu-eidas", ec, [ecCa, ecRoot], rsaRoot);
   // node-forge can't read a certificate if its key or its signature is EC.
+  await testSigning("RSA file with accents in the name", "br-icp", accented, [rsaCa, rsaRoot], ecRoot);
   await testSigning("RSA file from an EC CA", "eu-eidas", rsaUnderEc, [ecCa, ecRoot], rsaRoot);
   await testSigning("EC file from an RSA CA", "eu-eidas", ecUnderRsa, [rsaCa, rsaRoot], ecRoot);
   console.log("ok - certificate files");
