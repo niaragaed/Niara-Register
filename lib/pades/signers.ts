@@ -36,10 +36,6 @@ function certDer(cert: forge.pki.Certificate): Uint8Array {
   return fromBinaryString(forge.asn1.toDer(forge.pki.certificateToAsn1(cert)).getBytes());
 }
 
-function cn(attrs: forge.pki.CertificateField[]): string {
-  return String(attrs.find((a) => a.shortName === "CN")?.value ?? "");
-}
-
 // ---------------------------------------------------------------------------
 // A1: PKCS#12 file
 // ---------------------------------------------------------------------------
@@ -77,22 +73,16 @@ export async function openPfx(file: Uint8Array, password: string): Promise<Brows
   const ecInfo = rsaKey ? undefined : keyBags.find((b) => !b.key && b.asn1)?.asn1;
   if (!rsaKey && !ecInfo) throw new Error("No private key in the file.");
 
-  const certs = (p12.getBags({ bagType: forge.pki.oids.certBag })[forge.pki.oids.certBag] ?? [])
-    .map((b) => b.cert)
-    .filter((c): c is forge.pki.Certificate => Boolean(c));
-  // node-forge cannot parse certificates with EC keys either: it leaves them
-  // as raw ASN.1 in `asn1`. Keep every certificate as DER so none is lost.
+  // node-forge cannot read a certificate with an EC key, or one signed by an
+  // EC CA, either: it leaves them as raw ASN.1 in `asn1`. Keep every
+  // certificate as DER so none is lost.
   const rawCerts = (p12.getBags({ bagType: forge.pki.oids.certBag })[forge.pki.oids.certBag] ?? [])
     .map((b) => (b.cert ? certDer(b.cert) : b.asn1 ? fromBinaryString(forge.asn1.toDer(b.asn1).getBytes()) : null))
     .filter((d): d is Uint8Array => Boolean(d));
 
   if (rsaKey) {
-    const leaf = certs.find((c) => {
-      const pub = c.publicKey as forge.pki.rsa.PublicKey;
-      return pub.n && pub.n.equals(rsaKey.n) && pub.e.equals(rsaKey.e);
-    });
-    if (!leaf) throw new Error("The file has a private key but not its certificate.");
-    const leafDer = certDer(leaf);
+    const publicKey = forge.pki.publicKeyToRSAPublicKey(forge.pki.setRsaPublicKey(rsaKey.n, rsaKey.e));
+    const leaf = await findLeaf(rawCerts, fromBinaryString(forge.asn1.toDer(publicKey).getBytes()));
     const pkcs8 = forge.asn1.toDer(forge.pki.wrapRsaPrivateKey(forge.pki.privateKeyToAsn1(rsaKey))).getBytes();
     const cryptoKey = await crypto.subtle.importKey(
       "pkcs8",
@@ -102,9 +92,7 @@ export async function openPfx(file: Uint8Array, password: string): Promise<Brows
       ["sign"],
     );
     return {
-      certificate: leafDer,
-      chain: rawCerts.filter((d) => !sameBytes(d, leafDer)),
-      summary: { subject: cn(leaf.subject.attributes), issuer: cn(leaf.issuer.attributes), validTo: leaf.validity.notAfter },
+      ...leaf,
       async sign(toBeSigned) {
         return new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", cryptoKey, toBeSigned as BufferSource));
       },
@@ -114,6 +102,30 @@ export async function openPfx(file: Uint8Array, password: string): Promise<Brows
 }
 
 const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+/**
+ * The certificate of a key, found by its public key (the content of
+ * subjectPublicKey), and the other certificates of the file. Read with pkijs,
+ * which knows both RSA and EC.
+ */
+async function findLeaf(
+  certsDer: Uint8Array[],
+  publicKey: Uint8Array,
+): Promise<Pick<BrowserSigner, "certificate" | "chain" | "summary">> {
+  const pkijs = await import("pkijs");
+  const cn = (n: import("pkijs").RelativeDistinguishedNames) =>
+    String((n.typesAndValues.find((t) => t.type === "2.5.4.3")?.value as { valueBlock?: { value?: string } } | undefined)?.valueBlock?.value ?? "");
+  for (const der of certsDer) {
+    const cert = pkijs.Certificate.fromBER(der.slice().buffer as ArrayBuffer);
+    if (!sameBytes(new Uint8Array(cert.subjectPublicKeyInfo.subjectPublicKey.valueBlock.valueHexView), publicKey)) continue;
+    return {
+      certificate: der,
+      chain: certsDer.filter((d) => !sameBytes(d, der)),
+      summary: { subject: cn(cert.subject), issuer: cn(cert.issuer), validTo: cert.notAfter.value },
+    };
+  }
+  throw new Error("The file has a private key but not its certificate.");
+}
 
 const EC_CURVES: Record<string, { curve: "P-256" | "P-384" | "P-521"; size: number }> = {
   "1.2.840.10045.3.1.7": { curve: "P-256", size: 32 },
@@ -140,25 +152,10 @@ async function openEcKey(pkcs8: Uint8Array, certsDer: Uint8Array[]): Promise<Bro
   const jwk = await crypto.subtle.exportKey("jwk", probe);
   const point = new Uint8Array([4, ...b64urlToBytes(jwk.x!), ...b64urlToBytes(jwk.y!)]);
 
-  let leafDer: Uint8Array | null = null;
-  let leaf: import("pkijs").Certificate | null = null;
-  for (const der of certsDer) {
-    const c = pkijs.Certificate.fromBER(der.slice().buffer as ArrayBuffer);
-    const spk = new Uint8Array(c.subjectPublicKeyInfo.subjectPublicKey.valueBlock.valueHexView);
-    if (sameBytes(spk, point)) {
-      leaf = c;
-      leafDer = der;
-      break;
-    }
-  }
-  if (!leaf || !leafDer) throw new Error("The file has a private key but not its certificate.");
+  const leaf = await findLeaf(certsDer, point);
   const cryptoKey = await crypto.subtle.importKey("pkcs8", pkcs8 as BufferSource, algo, false, ["sign"]);
-  const rdnCn = (n: import("pkijs").RelativeDistinguishedNames) =>
-    String((n.typesAndValues.find((t) => t.type === "2.5.4.3")?.value as { valueBlock?: { value?: string } } | undefined)?.valueBlock?.value ?? "");
   return {
-    certificate: leafDer,
-    chain: certsDer.filter((d) => d !== leafDer),
-    summary: { subject: rdnCn(leaf.subject), issuer: rdnCn(leaf.issuer), validTo: leaf.notAfter.value },
+    ...leaf,
     async sign(toBeSigned) {
       // Raw r||s; buildPadesCms converts it to DER.
       return new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, cryptoKey, toBeSigned as BufferSource));

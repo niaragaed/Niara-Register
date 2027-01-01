@@ -8,8 +8,9 @@
  *     certificate;
  *   - a certificate changed without the password, by the BMPString chunks of
  *     GHSA-gf9w-p28v-g2cc (node-forge < 1.4.6), is refused;
- *   - an RSA file, an EC file and files with a full chain sign a PDF that
- *     inspectPdfSignatures accepts, and a PDF changed afterwards is refused.
+ *   - an RSA file, an EC file and files with a full chain, also one that mixes
+ *     RSA and EC, sign a PDF that inspectPdfSignatures accepts, and a PDF
+ *     changed afterwards is refused.
  * Run: npm test
  */
 import assert from "node:assert/strict";
@@ -283,6 +284,8 @@ function trustOnly(root: Issued): EuTrustList {
 
 async function testSigning(label: string, framework: FrameworkId, leaf: Issued, chain: Issued[] = [], stranger?: Issued) {
   const signer = await openPfx(await makeP12(leaf, chain), PASSWORD);
+  assert.equal(signer.summary.subject, leaf.name);
+  assert.deepEqual(Buffer.from(signer.certificate), leaf.der, `${label}: certificate byte for byte`);
   assert.deepEqual(signer.chain.map((c) => Buffer.from(c)), chain.map((c) => c.der), `${label}: whole chain kept`);
   const signed = await signPdf(await makePdf(), signer, { signerName: signer.summary.subject }, framework);
 
@@ -322,9 +325,11 @@ async function main() {
     issue("Test RSA CA", "rsa", true, rsaRoot),
     issue("Test EC CA", "P-256", true, ecRoot),
   ]);
-  const [rsa, ec] = await Promise.all([
+  const [rsa, ec, rsaUnderEc, ecUnderRsa] = await Promise.all([
     issue("RSA HOLDER TEST", "rsa", false, rsaCa),
     issue("EC HOLDER TEST", "P-256", false, ecCa),
+    issue("RSA HOLDER UNDER EC CA", "rsa", false, ecCa),
+    issue("EC HOLDER UNDER RSA CA", "P-256", false, rsaCa),
   ]);
 
   await testRefusals("RSA file", rsa);
@@ -339,6 +344,9 @@ async function main() {
   await testSigning("EC file", "eu-eidas", ec);
   await testSigning("RSA file with its full chain", "br-icp", rsa, [rsaCa, rsaRoot], ecRoot);
   await testSigning("EC file with its full chain", "eu-eidas", ec, [ecCa, ecRoot], rsaRoot);
+  // node-forge can't read a certificate if its key or its signature is EC.
+  await testSigning("RSA file from an EC CA", "eu-eidas", rsaUnderEc, [ecCa, ecRoot], rsaRoot);
+  await testSigning("EC file from an RSA CA", "eu-eidas", ecUnderRsa, [rsaCa, rsaRoot], ecRoot);
   console.log("ok - certificate files");
 }
 
