@@ -3,7 +3,7 @@
  * certificate and file is made here and thrown away.
  *   - the right password opens the file; a wrong or empty password, a changed
  *     byte in the content and a changed MAC are refused with a message that
- *     says why;
+ *     says why; so is a file without a MAC;
  *   - no single changed byte anywhere in a file gives another key or
  *     certificate;
  *   - a certificate changed without the password, by the BMPString chunks of
@@ -18,7 +18,7 @@ import forge from "node-forge";
 import * as asn1js from "asn1js";
 import * as pkijs from "pkijs";
 import { PDFDocument, StandardFonts } from "pdf-lib";
-import { openPfx, WrongPasswordError } from "../lib/pades/signers";
+import { MissingMacError, openPfx, WrongPasswordError } from "../lib/pades/signers";
 import { signPdf } from "../lib/pades/sign";
 import { inspectPdfSignatures } from "../lib/pades/inspect";
 import { normalizeName, type EuTrustList } from "../lib/pades/eu-trust";
@@ -231,6 +231,21 @@ async function testBmpStringChunks(leaf: Issued) {
   console.log("ok - GHSA-gf9w-p28v-g2cc: certificate changed behind the MAC is refused");
 }
 
+/**
+ * RFC 7292 makes the MAC optional, and node-forge opens a file without one. So
+ * anyone could remove it and then change a certificate without the password.
+ */
+async function testMissingMac(label: string, leaf: Issued) {
+  const pfx = asn1.fromDer((await makeP12(leaf, [])).toString("latin1"));
+  (pfx.value as forge.asn1.Asn1[]).pop();
+  const noMac = Buffer.from(derOf(pfx), "latin1");
+  const changed = flipped(noMac, find(noMac, leaf.der) + leaf.der.indexOf(leaf.name));
+  for (const [what, file] of Object.entries({ untouched: noMac, "certificate changed": changed })) {
+    await assert.rejects(() => openPfx(file, PASSWORD), MissingMacError, `${label} without a MAC, ${what}`);
+  }
+  console.log(`ok - ${label}: refused without a MAC`);
+}
+
 // ---------------------------------------------------------------------------
 // Signing
 // ---------------------------------------------------------------------------
@@ -315,6 +330,8 @@ async function main() {
   await testRefusals("RSA file", rsa);
   await testRefusals("EC file", ec);
   await testEveryByte(ec);
+  await testMissingMac("RSA file", rsa);
+  await testMissingMac("EC file", ec);
   await testBmpStringChunks(rsa);
   await testBmpStringChunks(ec);
 

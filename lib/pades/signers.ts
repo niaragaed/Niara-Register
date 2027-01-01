@@ -46,15 +46,25 @@ function cn(attrs: forge.pki.CertificateField[]): string {
 
 export class WrongPasswordError extends Error {}
 
+/** The file has no MAC, so nothing shows whether it was changed. */
+export class MissingMacError extends Error {}
+
 export async function openPfx(file: Uint8Array, password: string): Promise<BrowserSigner> {
   let p12: forge.pkcs12.Pkcs12Pfx;
+  let pfx: forge.asn1.Asn1;
   try {
-    const asn1 = forge.asn1.fromDer(toBinaryString(file));
-    p12 = forge.pkcs12.pkcs12FromAsn1(asn1, false, password);
+    pfx = forge.asn1.fromDer(toBinaryString(file));
+    p12 = forge.pkcs12.pkcs12FromAsn1(pfx, false, password);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (/password|MAC|decrypt|Invalid/i.test(message)) throw new WrongPasswordError(message);
     throw new Error(`Could not open the certificate file: ${message}`);
+  }
+  // PFX ::= SEQUENCE { version, authSafe, macData OPTIONAL }. node-forge
+  // verifies macData if it is there and throws if it can't, but accepts a file
+  // without it: removing the MAC would hide any change to the file.
+  if (pfx.value.length < 3) {
+    throw new MissingMacError("The certificate file has no integrity check (MAC). Export it again with a password.");
   }
 
   const keyBags = [

@@ -402,6 +402,8 @@ export const en = {
     open: "Open certificate",
     opening: "Opening...",
     wrongPassword: "Wrong password, or the file is damaged or not a certificate.",
+    missingMac:
+      "This file has no integrity check (MAC), so changes to it can't be detected. Export the certificate again with a password.",
     listA3: "List certificates",
     listing: "Looking for certificates...",
     webPkiMissing: "The Web PKI component is not installed.",
@@ -1158,6 +1160,8 @@ export const pt: Dictionary = {
     open: "Abrir certificado",
     opening: "Abrindo...",
     wrongPassword: "Senha incorreta, ou o arquivo está danificado ou não é um certificado.",
+    missingMac:
+      "Este arquivo não tem verificação de integridade (MAC), e alterações nele não podem ser detectadas. Exporte o certificado novamente com uma senha.",
     listA3: "Listar certificados",
     listing: "Procurando certificados...",
     webPkiMissing: "O componente Web PKI não está instalado.",

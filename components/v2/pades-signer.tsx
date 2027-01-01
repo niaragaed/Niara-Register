@@ -6,6 +6,7 @@
 import { useState } from "react";
 import type { Dictionary } from "@/lib/i18n/dictionaries";
 import {
+  MissingMacError,
   WebPkiNotInstalledError,
   WrongPasswordError,
   listWebPkiCertificates,
@@ -62,9 +63,11 @@ export function PadesSigner({
       setError(
         e instanceof WrongPasswordError
           ? t.wrongPassword
-          : e instanceof Error
-            ? e.message
-            : String(e),
+          : e instanceof MissingMacError
+            ? t.missingMac
+            : e instanceof Error
+              ? e.message
+              : String(e),
       );
     } finally {
       setBusy(null);
